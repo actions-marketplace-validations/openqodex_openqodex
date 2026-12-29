@@ -437,7 +437,7 @@ export function renderV3(s) {
     ["Unresolved findings (no ruling yet)", (c) => String(c.precision.unresolved)],
     ["Unique-issue precision, lower to upper", (c) => bounds(c.uniqueIssuePrecision)],
     ["Redundancy (findings beyond one per issue)", (c) => pct(c.redundancy)],
-    ["F1 (on the lower precision bound)", (c) => c.f1.toFixed(2)],
+    ["F1 (on the lower precision bound)", (c) => (c.f1 === null ? "n/a" : c.f1.toFixed(2))],
     ["Clean changes with no finding", (c) => pct(c.controls)],
     ["Findings per clean change", (c) => (c.cleanFindingsPerCase.cases === 0 ? "n/a" : (c.cleanFindingsPerCase.findings / c.cleanFindingsPerCase.cases).toFixed(2))],
     ["Reviews complete / incomplete / failed / never started", (c) => `${c.population.complete} / ${c.population.incomplete} / ${c.population.failed} / ${c.population.unstarted}`],
@@ -709,6 +709,10 @@ function main() {
   const scanOnly = score.mode === "scan";
   if (older && (older.manifest.mode ?? "review") !== score.mode) {
     console.error(`${older.name} is a ${older.manifest.mode ?? "review"} run and ${run.name} a ${score.mode} run; compare runs of one mode`);
+    process.exit(2);
+  }
+  if (older && (older.manifest.review?.effort ?? null) !== (run.manifest.review?.effort ?? null)) {
+    console.error(`${older.name} used reviewer effort ${older.manifest.review?.effort ?? "default"} and ${run.name} used ${run.manifest.review?.effort ?? "default"}; compare runs of one reviewer effort`);
     process.exit(2);
   }
   const regs = older ? (scanOnly ? scanRegressions(olderScored.jobs, jobs) : regressions(olderScored.jobs, jobs)) : [];

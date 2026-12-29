@@ -15,7 +15,7 @@
 // function of a node comes from a stack kept during the one walk over the
 // tree, never from a walk up its parents.
 import type { Node } from "web-tree-sitter";
-import { assembledText, keepParts, keptShape, ledForm, methodText, requestPathText, requestSegmentText, routePathText, routeSegmentText, urlParts } from "../shared/kept.js";
+import { assembledText, keepParts, keptShape, ledForm, methodText, requestPathText, requestSegmentText, routePathText, routeSegmentText, sharedPathText, urlParts } from "../shared/kept.js";
 import type { FrameworkFactBase } from "../plugin.js";
 
 export const MAX_SOURCE_BYTES = 256 * 1024;
@@ -83,8 +83,10 @@ export type GoHttpFact =
   // type. `index` is the position among the parameters, -1 for a receiver.
   // `scope` is the line of the function that declares it; `decl` its key.
   | (FrameworkFactBase & { kind: "param"; name: string; type: string[]; pointer: boolean; func: boolean; index: number; scope: number; decl: Decl })
-  // A package-level string constant: `const prefix = "/api"`.
-  | (FrameworkFactBase & { kind: "const"; name: string; value: string })
+  // A package-level string constant: `const prefix = "/api"`. `value` is null
+  // when the literal was dropped (for example an empty or non-path string) so
+  // sibling files still detect a build-tag conflict on the constant's name.
+  | (FrameworkFactBase & { kind: "const"; name: string; value: string | null })
   // A composite literal of a type named Server: `http.Server{Handler: h}`.
   // `handler` is null when the literal sets no Handler field.
   | (FrameworkFactBase & { kind: "server"; type: string[]; handler: Expr | null; scopes: number[] })
@@ -381,12 +383,14 @@ const namedChildren = (list: Node | null): Node[] => {
 // shared/kept.ts: the pattern Handle and HandleFunc are given and the
 // prefix http.StripPrefix is given, as the mux reads them (a route), the
 // method and target of a request (a request: nothing from a "?" or a "#"
-// on), and a package constant one of those names. Every other literal, in
-// a handler, a value, a server or an address, is kept as `other`, and an
-// unused constant is not kept.
+// on), a package constant one of those names, and a path-shaped package
+// constant that a sibling file in the same package can share. Every other
+// literal, in a handler, a value, a server or an address, is kept as `other`,
+// and any other package constant keeps a null value marker so build-tag
+// conflicts across sibling files stay visible without caching its text.
 // "segment" and "tsegment": a later piece of a route's and of a request's
 // path; "tpath": a constant after an address, kept only as a request path.
-type Form = "pattern" | "path" | "method" | "target" | "tpath" | "segment" | "tsegment";
+export type Form = "pattern" | "path" | "method" | "target" | "tpath" | "segment" | "tsegment";
 const unread = (e: Expr): Expr => ({ t: "other", line: e.line, column: e.column });
 const isHostChar = (c: number) => (c >= 48 && c <= 58) || ((c | 32) >= 97 && (c | 32) <= 122) || c === 45 || c === 46 || c === 91 || c === 93;
 
@@ -424,12 +428,12 @@ const FORMS: Record<Form, (s: string) => string | null> = { pattern: keptShape(p
 // The path form of each place a text is read in.
 const PATH_FORM: Partial<Record<Form, "route" | "request">> = { pattern: "route", path: "route", target: "request" };
 
-function keepRead(facts: GoHttpFact[]): GoHttpFact[] {
+function keepRead(facts: GoHttpFact[], READ: Record<string, (Form | null)[]>): GoHttpFact[] {
   // A package constant of this file, as resolve reads one (the first
   // declaration of the name), from one index made once, so a lookup per
   // concatenation never scans the facts again.
   const constants = new Map<string, string>();
-  for (const f of facts) if (f.kind === "const" && !constants.has(f.name)) constants.set(f.name, f.value);
+  for (const f of facts) if (f.kind === "const" && f.value !== null && !constants.has(f.name)) constants.set(f.name, f.value);
   const constant = (name: string): string | null => constants.get(name) ?? null;
   const used = new Map<string, Set<Form>>();
   const use = (ref: string[], form: Form) => {
@@ -486,7 +490,6 @@ function keepRead(facts: GoHttpFact[]): GoHttpFact[] {
         return e;
     }
   };
-  const READ: Record<string, (Form | null)[]> = { Handle: ["pattern"], HandleFunc: ["pattern"], NewRequest: ["method", "target"], NewRequestWithContext: [null, "method", "target"] };
   const out: GoHttpFact[] = facts.map((f) => {
     switch (f.kind) {
       case "call": {
@@ -507,28 +510,43 @@ function keepRead(facts: GoHttpFact[]): GoHttpFact[] {
     const lf = ledForm(l.lead, constant);
     use(l.ref, l.form === "target" ? (lf === "segment" ? "tsegment" : "tpath") : lf === "segment" ? "segment" : "path");
   }
-  // A constant is kept, in the form a use reads it in, only when some use reads it.
+  // A constant is kept in the form a use reads it in, or when it has a shared
+  // path shape so sibling files in the same Go package can read it; any other
+  // package constant keeps a textless null marker so build-tag conflicts stay
+  // visible across sibling files.
   const kept: GoHttpFact[] = [];
+  const nullConsts: GoHttpFact[] = [];
   for (const f of out) {
     if (f.kind !== "const") {
       kept.push(f);
       continue;
     }
+    const raw = f.value;
+    if (raw === null) {
+      nullConsts.push(f);
+      continue;
+    }
     const forms = used.get(f.name);
-    const v = forms ? ([...forms].map((form) => FORMS[form](f.value)).find((x) => x !== null) ?? null) : null;
-    if (v !== null) kept.push({ ...f, value: v });
+    const v = forms
+      ? ([...forms].map((form) => FORMS[form](raw)).find((x) => x !== null) ?? null)
+      : sharedPathText(raw);
+    if (v === null) nullConsts.push({ ...f, value: null });
+    else kept.push({ ...f, value: v });
   }
-  return kept;
+  return [...kept, ...nullConsts];
 }
 
 // The facts another file can use, kept from a file that holds no watched
 // call and no server literal: package-level values (a mux or a handler
-// named from another file), parameters typed as a handler (a wrapper's
-// signature), ServeHTTP methods, test functions and the parse error.
+// named from another file), path-shaped constants, parameters typed as a
+// handler (a wrapper's signature), ServeHTTP methods, test functions and the
+// parse error.
 function keepOutside(f: GoHttpFact): boolean {
   switch (f.kind) {
     case "value":
       return f.decl === null;
+    case "const":
+      return true;
     case "param": {
       const last = f.type[f.type.length - 1];
       return f.func || last === "Handler" || last === "HandlerFunc";
@@ -542,7 +560,18 @@ function keepOutside(f: GoHttpFact): boolean {
   }
 }
 
+// What one plugin reads with this walk: the selector calls it watches, and
+// for each, the form each argument's text is kept in (null: names only).
+export type ReadSpec = { watched: ReadonlySet<string>; read: Record<string, (Form | null)[]> };
+const NET_HTTP: ReadSpec = { watched: WATCHED, read: { Handle: ["pattern"], HandleFunc: ["pattern"], NewRequest: ["method", "target"], NewRequestWithContext: [null, "method", "target"] } };
+
 export function readFacts(root: Node): GoHttpFact[] {
+  return readFactsWith(root, NET_HTTP);
+}
+
+// The same walk for another Go router (gin): its own watched calls and the
+// forms their arguments are kept in.
+export function readFactsWith(root: Node, spec: ReadSpec): GoHttpFact[] {
   if (root.endIndex > MAX_SOURCE_BYTES) return [{ kind: "too-large", line: 1, column: 1, bytes: root.endIndex }];
   const out: GoHttpFact[] = root.hasError ? [{ kind: "parse-error", line: 1, column: 1 }] : [];
   // The depths of the ERROR nodes the walk is inside: nothing is read there.
@@ -703,7 +732,7 @@ export function readFacts(root: Node): GoHttpFact[] {
         const callee = node.childForFieldName("function");
         if (callee?.type !== "selector_expression") return;
         const prop = callee.childForFieldName("field")?.text;
-        if (!prop || !WATCHED.has(prop) || node.hasError) return;
+        if (!prop || !spec.watched.has(prop) || node.hasError) return;
         const b: Budget = { left: MAX_EXPR_NODES };
         const recv = read(callee.childForFieldName("operand"), b, 0, declHere);
         const { args, omitted } = readArgs(node.childForFieldName("arguments"), b, 0, declHere);
@@ -736,7 +765,7 @@ export function readFacts(root: Node): GoHttpFact[] {
       // Leaving the node at this depth: the scopes it opened close, and the names it declares bind.
       close(depth);
       if (cursor.gotoNextSibling()) break;
-      if (!cursor.gotoParent()) return keepRead(out.some((f) => f.kind === "call" || f.kind === "server") ? out : out.filter(keepOutside));
+      if (!cursor.gotoParent()) return keepRead(out.some((f) => f.kind === "call" || f.kind === "server") ? out : out.filter(keepOutside), spec.read);
       depth--;
     }
   }
@@ -829,7 +858,7 @@ export function isGoHttpFact(v: unknown): v is GoHttpFact {
     case "param":
       return typeof f.name === "string" && strings(f.type) && typeof f.pointer === "boolean" && typeof f.func === "boolean" && Number.isInteger(f.index) && Number.isInteger(f.scope) && typeof f.decl === "string";
     case "const":
-      return typeof f.name === "string" && typeof f.value === "string";
+      return typeof f.name === "string" && (f.value === null || typeof f.value === "string");
     case "server":
       return strings(f.type) && (f.handler === null || isExpr(f.handler)) && ints(f.scopes);
     case "serve-http":

@@ -15,7 +15,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
-import { RULES, RULES_VERSION, shownFindings, classify, regressions, ruleCodeHash, ruleSources, rulesDifferences, rulesHash, runDifferences, scannerPlaces, scoreBrief, scoreJob, scoreSample, specDifferences, summarize, summarizeJobs, value } from "../lib/score.mjs";
+import { RULES, RULES_VERSION, shownFindings, classify, lineMatches, locationMatch, regressions, ruleCodeHash, ruleSources, rulesDifferences, rulesHash, runDifferences, scannerPlaces, scoreBrief, scoreJob, scoreSample, specDifferences, summarize, summarizeJobs, value } from "../lib/score.mjs";
 import { attemptDir, executeRun, planJobs, runManifest, sampleRecord } from "../lib/runner.mjs";
 import { loadRun, renderV3, scoreRun } from "../score.mjs";
 import { removeTempDirs, tempDir } from "../../tests/temp-dirs.mjs";
@@ -288,7 +288,7 @@ async function savedRun({ repeat, attempts, caseSpec = spec }) {
   await executeRun({ out, manifest: handManifest(jobs, repeat), jobs, copies: [[join(root, "hand.json"), "cases/hand.json"]], runJob: async (job) => {
     for (const a of attempts.filter((x) => x.repeat === job.repeat)) {
       const dir = attemptDir(out, job, a.attempt);
-      const rec = sampleRecord({ job, attempt: a.attempt, result: { code: a.report ? 0 : 2, signal: null, wallMs: 30_000 }, report: a.report, who: null, startedAt: "t", failure: a.report ? null : { cause: "no report.json" }, stopped: null });
+      const rec = sampleRecord({ usageRecord: { calls: [{ model: "claude-opus-5-5" }] }, job, attempt: a.attempt, result: { code: a.report ? 0 : 2, signal: null, wallMs: 30_000 }, report: a.report, who: null, startedAt: "t", failure: a.report ? null : { cause: "no report.json" }, stopped: null });
       write(join(dir, "sample.json"), JSON.stringify(rec));
       if (a.report) write(join(dir, "report", "report.json"), JSON.stringify(a.report));
       if (a.scan) write(join(dir, "report", "scan.json"), JSON.stringify(a.scan));
@@ -327,6 +327,12 @@ describe("a rule constant changes without a version bump, and old and new scores
     11: "2b889794bb039585e502a3221d25890da2d1e2adf015a4be4462973de502da3e",
     // Possible issues are judged after observations with their own tier.
     12: "d26295aaeb026a6f65646436beadfc9704e78d672c314d50318cbf099926318a",
+    // Issue 284: a health result on every review; an unhealthy one credits nothing and is failed.
+    13: "157a833899f0edcb185874b856d1303c0532b22c05006ea1f6e939b7047e8e91",
+    // Healthy native control status from its sample row without a clean pass (#433), and f1 null when nothing scores (#435).
+    14: "afa3e35e1f4f8c46581237a803021f15ac425e61bdabd18429576db3d59cda3e",
+    // A finding with no line number, null or undefined, is a location match for its whole file and never a hit (issue 153).
+    15: "3f2c947597c30434db5b82439a7c28725115704341fe723cdb241bbde6f721bc",
   };
 
   it("pins the hash of the rules block, constants and matching code included, to its version", () => {
@@ -391,7 +397,7 @@ describe("a job that never started leaves the denominator", () => {
     expect(seen).toHaveLength(8);
     expect(seen[0]).toMatchObject({ version: 3, rulesVersion: RULES_VERSION, planned: 8, ended: null });
     expect(seen[0].jobs).toEqual(jobs.map(({ jobId, caseId, config, repeat }) => ({ jobId, caseId, config, repeat })));
-    const retry = sampleRecord({ job: jobs[0], attempt: 2, result: { code: 0, signal: null, wallMs: 1 }, report: null, who: null, startedAt: "t", failure: null, stopped: null });
+    const retry = sampleRecord({ usageRecord: { calls: [{ model: "claude-opus-5-5" }] }, job: jobs[0], attempt: 2, result: { code: 0, signal: null, wallMs: 1 }, report: null, who: null, startedAt: "t", failure: null, stopped: null });
     expect(retry).toMatchObject({ jobId: jobs[0].jobId, caseId: CASE_ID, firstAttempt: false });
   });
 
@@ -426,6 +432,84 @@ describe("a successful retry replaces a failed first attempt", () => {
     // Format 2 scored both attempts; the difference is stated.
     expect(c.allAttempts.recall).toEqual({ hit: 1, of: 10 });
     expect(renderV3(score)).toMatch(/every saved attempt/);
+  });
+});
+
+describe("a native control attempt's population entry", () => {
+  const controlRow = {
+    reviewer: "control",
+    status: "complete",
+    nativeBody: "the control's answer",
+    modelStatus: "known",
+    models: ["claude-4-1"],
+    usage: { input_tokens: 1, output_tokens: 1 },
+  };
+  const controlJob = (status) => scoreJob({
+    job: { jobId: "planted/hand@abababab/c/1", caseId: "planted/hand@abababab", case: "hand", config: "c", repeat: 1 },
+    spec,
+    report: null,
+    row: status === "failed" ? { ...controlRow, status: "failed" } : controlRow,
+    brief: null,
+    origin: "planted",
+  });
+
+  it("counts a complete control review as complete, not failed", () => {
+    const j = controlJob("complete");
+    expect(j.status).toBe("complete");
+    expect(summarizeJobs([j]).population).toMatchObject({ planned: 1, complete: 1, failed: 0, unstarted: 0 });
+  });
+
+  it("counts a failed control attempt as failed, not complete", () => {
+    const j = controlJob("failed");
+    expect(j.status).toBe("failed");
+    expect(summarizeJobs([j]).population).toMatchObject({ planned: 1, failed: 1, complete: 0 });
+  });
+
+  it("never counts an unhealthy control review as complete, whether job.health failed or its body is an API error", () => {
+    const failedHealth = scoreJob({
+      job: { jobId: "planted/hand@abababab/c/1", caseId: "planted/hand@abababab", case: "hand", config: "c", repeat: 1, health: { ok: false, reason: "its record names no model" } },
+      spec,
+      report: null,
+      row: controlRow,
+      brief: null,
+      origin: "planted",
+    });
+    expect(failedHealth.status).toBe("failed");
+    expect(summarizeJobs([failedHealth]).population).toMatchObject({ planned: 1, complete: 0, failed: 1 });
+    const apiError = scoreJob({
+      job: { jobId: "planted/hand@abababab/c/1", caseId: "planted/hand@abababab", case: "hand", config: "c", repeat: 1 },
+      spec,
+      report: null,
+      row: { ...controlRow, nativeBody: "API Error: Can't reach the API server" },
+      brief: null,
+      origin: "planted",
+    });
+    expect(apiError.status).toBe("failed");
+    expect(summarizeJobs([apiError]).population).toMatchObject({ planned: 1, complete: 0, failed: 1 });
+  });
+
+  it("never awards a clean pass to a control review that has no report", () => {
+    const clean = { ...spec, clean: true, bugs: [] };
+    const control = scoreJob({
+      job: { jobId: "planted/clean@abababab/c/1", caseId: "planted/clean@abababab", case: "clean", config: "c", repeat: 1 },
+      spec: clean,
+      report: null,
+      row: controlRow,
+      brief: null,
+      origin: "planted",
+    });
+    expect(control.status).toBe("complete");
+    expect(control.controls).toEqual({ hit: 0, of: 1 });
+    expect(summarizeJobs([control]).controls).toEqual({ hit: 0, of: 1 });
+    const reviewed = scoreJob({
+      job: { jobId: "planted/clean@abababab/c/1", caseId: "planted/clean@abababab", case: "clean", config: "c", repeat: 1 },
+      spec: clean,
+      report: report([]),
+      row: {},
+      brief: null,
+      origin: "planted",
+    });
+    expect(reviewed.controls).toEqual({ hit: 1, of: 1 });
   });
 });
 
@@ -666,6 +750,48 @@ describe("a bug the spec expects from semgrep, found only by the reviewer, count
   });
 });
 
+describe("lineMatches reads a finding with no line number as the whole file (issue 153)", () => {
+  const truth = [{ id: "c1", file: "src/a.ts", lines: [5, 6], side: "right", valid: true }];
+
+  it("matches a finding whose line is undefined the same as one whose line is null", () => {
+    const undefinedLine = lineMatches([{ file: "src/a.ts", line: undefined, end: undefined }], truth);
+    const nullLine = lineMatches([{ file: "src/a.ts", line: null, end: null }], truth);
+    expect(nullLine.matches).toBe(1);
+    expect(nullLine).toEqual(undefinedLine);
+  });
+
+  it("still requires the file to match: a finding with no line in a different file is not near", () => {
+    const { matches } = lineMatches([{ file: "src/b.ts", line: null, end: null }], truth);
+    expect(matches).toBe(0);
+  });
+
+  it("still checks the line when one is given, further than k from the truth range", () => {
+    const { matches } = lineMatches([{ file: "src/a.ts", line: 50, end: 50 }], truth);
+    expect(matches).toBe(0);
+  });
+});
+
+// Failure 47: a finding with no line is credited with a bug, or not, by how the missing line is written.
+describe("a finding with no line number is scored the same way, null or undefined", () => {
+  const spec = {
+    bugs: [{ id: "b1", file: "src/a.ts", lines: [2, 6], anchor: { line: 2, text: "x" }, kind: ["bug"], severity: "major", mentions: ["overflow"] }],
+    extras: [{ file: "src/a.ts", lines: [40, 41], mentions: ["unused"], why: "a real side issue" }],
+  };
+  const raised = (title, line_number) => ({ file_path: "src/a.ts", line_number, title, category: "bug", severity: "major" });
+
+  for (const line of [null, undefined]) {
+    it(`never finds a bug or a side issue without naming its place (${line})`, () => {
+      expect(classify(raised("overflow", line), spec)).toEqual({ outcome: "false" });
+      expect(classify(raised("unused", line), spec)).toEqual({ outcome: "false" });
+    });
+
+    it(`is still a location match for a person to rule on, by AACR's line rule (${line})`, () => {
+      expect(locationMatch({ file: "src/a.ts", line, end: line }, spec)).toBe("b1");
+      expect(locationMatch({ file: "src/b.ts", line, end: line }, spec)).toBeNull();
+    });
+  }
+});
+
 // Failure 45: possible items reach every judge with their own tier.
 it("lists possible items after observations with tier possible", () => {
   const observation = finding("a.ts", 1, "style", "Observation");
@@ -687,4 +813,25 @@ it("lists under-floor outside-change items after observations, like possible ite
   const outside = { ...SQLI, origin: "agent", confidence: 0.55, floor: 0.7, title: "Outside possible" };
   const counted = { ...SQLI, origin: "agent", confidence: 0.9, title: "Outside counted" };
   expect(shownFindings(report([], { outside_change: [outside, counted], observations: [observation] })).map((f) => [f.title, f.tier])).toEqual([["Outside counted", "finding"], ["Observation", "observation"], ["Outside possible", "possible"]]);
+});
+
+describe("a run that scores nothing has no f1", () => {
+  const nothing = () => scoreJob({
+    job: { jobId: "planted/hand@abababab/c/1", caseId: "planted/hand@abababab", case: "hand", config: "c", repeat: 1 },
+    spec: { ...spec, bugs: [] },
+    report: null,
+    row: { reviewer: "control", status: "complete", nativeBody: "the control's answer", modelStatus: "known", models: ["claude-4-1"], usage: { input_tokens: 1, output_tokens: 1 } },
+    brief: null,
+    origin: "planted",
+  });
+
+  it("records f1 null when precision and recall both have zero denominators", () => {
+    expect(summarizeJobs([nothing()]).f1).toBeNull();
+  });
+
+  it("renders f1 as n/a when nothing scores", async () => {
+    const { score } = scoreRun(loadRun(await savedRun({ repeat: 1, attempts: [{ repeat: 1, attempt: 1, report: null }] })));
+    expect(score.byConfig[CONFIG].f1).toBeNull();
+    expect(renderV3(score)).toContain("| F1 (on the lower precision bound) | n/a |");
+  });
 });

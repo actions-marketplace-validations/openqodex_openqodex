@@ -1,8 +1,8 @@
 {
   "calls": [
     {
-      "callId": "finder:u1:local-1",
-      "reviewer": "finder:u1:local",
+      "callId": "finder:u1:all-1",
+      "reviewer": "finder:u1:all",
       "purpose": "find",
       "attempt": 1,
       "model": null,
@@ -13,8 +13,20 @@
       "durationMs": "<DURATION_MS>"
     },
     {
-      "callId": "finder:u1:contracts-1",
-      "reviewer": "finder:u1:contracts",
+      "callId": "finder:u2:all-1",
+      "reviewer": "finder:u2:all",
+      "purpose": "find",
+      "attempt": 1,
+      "model": null,
+      "inputTokens": null,
+      "outputTokens": null,
+      "costUsd": 0.01,
+      "outcome": "ok",
+      "durationMs": "<DURATION_MS>"
+    },
+    {
+      "callId": "finder:u3:all-1",
+      "reviewer": "finder:u3:all",
       "purpose": "find",
       "attempt": 1,
       "model": null,
@@ -97,56 +109,8 @@
       "durationMs": "<DURATION_MS>"
     },
     {
-      "callId": "verifier:7-1",
-      "reviewer": "verifier:7",
-      "purpose": "verify",
-      "attempt": 1,
-      "model": null,
-      "inputTokens": null,
-      "outputTokens": null,
-      "costUsd": 0.01,
-      "outcome": "ok",
-      "durationMs": "<DURATION_MS>"
-    },
-    {
-      "callId": "verifier:8-1",
-      "reviewer": "verifier:8",
-      "purpose": "verify",
-      "attempt": 1,
-      "model": null,
-      "inputTokens": null,
-      "outputTokens": null,
-      "costUsd": 0.01,
-      "outcome": "ok",
-      "durationMs": "<DURATION_MS>"
-    },
-    {
-      "callId": "verifier:9-1",
-      "reviewer": "verifier:9",
-      "purpose": "verify",
-      "attempt": 1,
-      "model": null,
-      "inputTokens": null,
-      "outputTokens": null,
-      "costUsd": 0.01,
-      "outcome": "ok",
-      "durationMs": "<DURATION_MS>"
-    },
-    {
-      "callId": "verifier:10-1",
-      "reviewer": "verifier:10",
-      "purpose": "verify",
-      "attempt": 1,
-      "model": null,
-      "inputTokens": null,
-      "outputTokens": null,
-      "costUsd": 0.01,
-      "outcome": "ok",
-      "durationMs": "<DURATION_MS>"
-    },
-    {
-      "callId": "verifier:11-1",
-      "reviewer": "verifier:11",
+      "callId": "verifier:reconcile-1",
+      "reviewer": "verifier:reconcile",
       "purpose": "verify",
       "attempt": 1,
       "model": null,
@@ -158,14 +122,15 @@
     }
   ],
   "totals": {
-    "attempts": 13,
-    "invoked": 13,
+    "attempts": 10,
+    "invoked": 10,
     "failed": 0,
     "refused": 0,
     "inputTokens": null,
     "outputTokens": null,
-    "cacheReadTokens": 0,
-    "cacheWriteTokens": 0,
-    "costUsd": 0.12999999999999998
+    "freshInputTokens": null,
+    "cacheReadTokens": null,
+    "cacheWriteTokens": null,
+    "costUsd": 0.09999999999999999
   }
 }

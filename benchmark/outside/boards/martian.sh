@@ -8,7 +8,7 @@
 #       builds its venv beside it (code-review-benchmark@<commit>.venv) with
 #       uv, Python 3.11 and their uv.lock, so the checkout holds nothing but
 #       the pinned tree; nothing is installed globally.
-#   benchmark/outside/boards/martian.sh <run folder> [--dry-run]
+#   benchmark/outside/boards/martian.sh <run folder> (--wave <id> | --dry-run)
 #       1. converts the run (outside/convert/martian.mjs) into
 #          <run>/outside/martian/, unless it holds a conversion already;
 #          only a release run converts, and the access is logged;
@@ -17,7 +17,9 @@
 #          values hidden, and stops;
 #       3. prepares their checkout and runs their steps 2, 2.5 and 3 and
 #          score_profiles in <run>/outside/martian/work (martian-judge.mjs),
-#          which checks the conversion and the release gate again first;
+#          which checks the conversion and the release gate again first,
+#          and reserves the judging's forecast in the wave named by --wave
+#          (benchmark/lib/wave.mjs);
 #       4. leaves <tool>/evaluation.json per tool name and eval.json.
 #
 # The judge's base URL and key never pass through this script:
@@ -43,11 +45,31 @@ die() {
 
 dry=0
 prepare_only=0
+seen_diagnostic=0
 run=""
+wave=""
+custom_out=""
+max_usd=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --prepare) prepare_only=1 ;;
     --dry-run) dry=1 ;;
+    --seen-diagnostic) seen_diagnostic=1 ;;
+    --out)
+      [ $# -ge 2 ] || die "--out needs a folder outside the run"
+      custom_out=$2
+      shift
+      ;;
+    --max-usd)
+      [ $# -ge 2 ] || die "--max-usd needs a dollar amount"
+      max_usd=$2
+      shift
+      ;;
+    --wave)
+      [ $# -ge 2 ] || die "--wave needs a wave id"
+      wave=$2
+      shift
+      ;;
     -*) die "unknown option $1" ;;
     *)
       [ -z "$run" ] || die "name one run folder"
@@ -93,20 +115,38 @@ if [ "$prepare_only" = 1 ]; then
   exit 0
 fi
 
-[ -n "$run" ] || die "usage: martian.sh --prepare | martian.sh <run folder> [--dry-run]"
+[ -n "$run" ] || die "usage: martian.sh --prepare | martian.sh <run folder> [--seen-diagnostic --out <dir>] [--max-usd <n>] (--wave <id> | --dry-run)"
+[ "$dry" = 1 ] || [ -n "$wave" ] || die "--wave <id> is required: the judging pays a model (node benchmark/lib/wave.mjs --wave-new <id> starts one)"
 [ -f "$run/manifest.json" ] || die "$run holds no manifest.json; it is not a benchmark run"
 run=$(cd "$run" && pwd)
-out="$run/outside/martian"
 
-if [ -f "$out/convert.json" ]; then
-  echo "martian.sh: $out holds a conversion already; martian-judge.mjs checks it against the run's manifest and the access log"
+extra_judge_args=()
+if [ -n "$max_usd" ]; then
+  extra_judge_args+=(--max-usd "$max_usd")
+fi
+
+if [ "$seen_diagnostic" = 1 ]; then
+  [ -n "$custom_out" ] || die "--out <dir> is required with --seen-diagnostic (must be outside the run folder)"
+  out="$custom_out"
+  if [ -f "$out/convert.json" ]; then
+    echo "martian.sh: $out holds a seen-diagnostic conversion already; martian-judge.mjs checks it against the run's manifest and the committed split"
+  else
+    node "$convert" convert "$run" --seen-diagnostic --out "$out"
+  fi
+  extra_judge_args+=(--seen-diagnostic --out "$out")
 else
-  node "$convert" convert "$run"
+  [ -z "$custom_out" ] || die "--out is for --seen-diagnostic only; a release run writes outside/martian inside the run"
+  out="$run/outside/martian"
+  if [ -f "$out/convert.json" ]; then
+    echo "martian.sh: $out holds a conversion already; martian-judge.mjs checks it against the run's manifest and the access log"
+  else
+    node "$convert" convert "$run"
+  fi
 fi
 
 if [ "$dry" = 1 ]; then
-  exec node "$judge" "$run" --dry-run --checkout "$offline" --python "$python"
+  exec node "$judge" "$run" --dry-run --checkout "$offline" --python "$python" ${extra_judge_args[@]+"${extra_judge_args[@]}"}
 fi
 
 prepare
-exec node "$judge" "$run" --checkout "$offline" --python "$python"
+exec node "$judge" "$run" --checkout "$offline" --python "$python" --wave "$wave" ${extra_judge_args[@]+"${extra_judge_args[@]}"}

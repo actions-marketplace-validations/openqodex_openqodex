@@ -3,7 +3,8 @@
 // `review` prints names each finding by its number and title only; once the
 // developer says which to fix ("fix 1 and 3"), the agent prints those here:
 // where, the problem, why it matters, the fix, any suggested change and the
-// source. `all` prints every finding.
+// source. `all` prints counted findings; numbered IDs (`1,2`) also select
+// observations, possible issues and older issues.
 //
 // The review is the one recorded in the developer's own OpenQodex home
 // (receipts.ts), never the newest folder under .openqodex/reviews/, which a
@@ -16,17 +17,22 @@ import { OpenQodexError, findRepoRoot, isRepoState, readFileBounded, readRepoFil
 import type { Report } from "@openqodex/core";
 import { EXIT_OK } from "../exit-codes.js";
 import { parseFlags } from "../flags.js";
-import { openqodexHomeDir } from "../launcher.js";
+import { cliRunner, openqodexHomeDir } from "../launcher.js";
 import { readHomeLastReview } from "../receipts.js";
 
 const MAX_REPORT_BYTES = 32 * 1024 * 1024;
 const MAX_NUMBERS = 200;
 
 // "1,3", "1, 3", "1 3" or "all", as given in one or more arguments.
-function numbersOf(args: string[], findings: number, observations = 0, possible = 0): number[] {
-  const count = findings + observations + possible;
+function numbersOf(args: string[], findings: number, observations = 0, possible = 0, older = 0): number[] {
+  const count = findings + observations + possible + older;
   const words = args.join(",").split(/[\s,]+/).filter((w) => w !== "");
-  if (words.length === 0) throw new OpenQodexError("name the findings to print by their numbers in the receipt, such as openqodex findings 1,3, or all");
+  if (words.length === 0) {
+    const runner = cliRunner();
+    throw new OpenQodexError(
+      `name the findings to print by their numbers in the receipt (such as ${runner} findings 1,2, which also selects observations and possible issues), or use ${runner} findings all to print counted findings`,
+    );
+  }
   if (words.length === 1 && words[0] === "all") return Array.from({ length: findings }, (_, i) => i + 1);
   if (words.length > MAX_NUMBERS) throw new OpenQodexError(`name at most ${MAX_NUMBERS} findings at once, or all`);
   const out = new Set<number>();
@@ -34,7 +40,7 @@ function numbersOf(args: string[], findings: number, observations = 0, possible 
     if (!/^[1-9]\d{0,5}$/.test(w)) throw new OpenQodexError(`${w} is not a finding number; use the numbers in the receipt, such as 1,3, or all`);
     const n = Number(w);
     if (n > count) {
-      if (possible > 0) {
+      if (possible + older > 0) {
         // wording: session
         throw new OpenQodexError(`${n} is not an item of the last review. ${count === 1 ? "Its only item is numbered 1." : `Its ${count} items are numbered 1 to ${count}.`}`);
       }
@@ -78,10 +84,10 @@ export async function run(args: string[]): Promise<number> {
   } catch {
     report = null;
   }
-  if (report === null || report.kind !== "review" || report.change_id !== last.change_id || !Array.isArray(report.findings) || (report.observations !== undefined && !Array.isArray(report.observations)) || (report.possible !== undefined && !Array.isArray(report.possible))) {
+  if (report === null || report.kind !== "review" || report.change_id !== last.change_id || !Array.isArray(report.findings) || (report.observations !== undefined && !Array.isArray(report.observations)) || (report.possible !== undefined && !Array.isArray(report.possible)) || (report.pre_existing !== undefined && !Array.isArray(report.pre_existing))) {
     throw new OpenQodexError(`${unverified}the report of the last review is not in the shape openqodex writes; run openqodex review again`);
   }
-  const numbers = numbersOf(positionals, report.findings.length, report.observations?.length ?? 0, report.possible?.length ?? 0);
+  const numbers = numbersOf(positionals, report.findings.length, report.observations?.length ?? 0, report.possible?.length ?? 0, report.pre_existing?.length ?? 0);
   process.stdout.write(`From the review in ${last.shown}\n\n${renderFindingDetails(report, numbers)}`);
   return EXIT_OK;
 }

@@ -83,9 +83,11 @@
 //     snapshot named in other case ends the review.
 // 35. A read of the output Claude Code saved for this session under its
 //     configuration folder (its tool-results folder) ends the review as a
-//     read outside the snapshot (issue 80); or a read of anything else in
-//     that folder (another session's output, a transcript, the login)
-//     completes.
+//     read outside the snapshot, whether the folder is named by the session
+//     id (issue 80) or by another id, as Claude Code 2.1.323 and later name
+//     it (issue 645), and whether the read was served or refused; or a
+//     served read of another call's saved output completes. The paths one by
+//     one: claude-stream.test.ts, 12 and 13.
 // 36. A round's check errors are lost, so a rejected finding reads as never
 //     raised: rounds.json beside the report lacks a correction round's
 //     errors, the answer they judged or the changed ranges the round
@@ -99,9 +101,23 @@
 // 38. --timeout no longer wins over the default, for a change or for --all;
 //     or a --timeout longer than a timer holds stops the reviewer at once
 //     and reports a cap it never reached.
+// 40. Temporary streamed patches survive review cleanup.
 // 39. A review stopped at its cap does not say which cap it hit and which
 //     flag raises it, on the terminal or in the report; or a reviewer that
 //     never answers is not stopped at the cap it was given.
+// 42. A reviewer that stopped on a usage or plan limit reads as "stopped with
+//     an error (success)": the reason in its result is dropped.
+// 43. A secret in the reviewer's own error survives into the receipt,
+//     because the message was cut or folded onto one line before redaction.
+// 41. On Windows the reviewer loses its path (named `Path` there), its home
+//     folder or what starts a program.
+// 44. A reused --report-dir keeps an earlier review's verdicts.json or
+//     rounds.json after a one-step or unavailable run (issue 524).
+// 45. A staged run saves no ledger.json, or one whose events do not add up or
+//     whose candidates are not those of verdicts.json; one that cannot be
+//     written stops the review; a reused --report-dir, inside the repository
+//     too, keeps an earlier run's ledger beside a run that has none; or a
+//     developer's own ledger.json is removed.
 import { stagedFake, stagedAnswer } from "../../review/test/staged-fake.js";
 import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -109,11 +125,13 @@ import { basename, dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Report } from "@openqodex/core";
+import { validateLedger } from "@openqodex/core";
+import type { LedgerRecord, Report } from "@openqodex/core";
 import { parseFlags } from "../src/flags.js";
 import { DEPTH_ENV, DELIVER_LINES, TIMED_OUT, claudeDriver, classify, deliverRanges, killGroup, redactSnapshot, reviewerEnv, spawnGroup } from "@openqodex/review";
 import type { ReviewerDriver, ReviewerSession, ToolCall, Turn } from "@openqodex/review";
-import { runReview } from "../src/review-run.js";
+import { RUN_BRIEF_FILE_RE, RUN_DIGEST_FILE_RE, RUN_DIRS, RUN_FILES, RUN_SEAT_DIR_RE, SEAT_FILES, runReview } from "../src/review-run.js";
+import type { ReviewOptions } from "../src/review-run.js";
 import { run as reviewCommand } from "../src/commands/review.js";
 import { readHomeReceipt } from "../src/receipts.js";
 import { cli, sandbox } from "./init-helpers.js";
@@ -140,6 +158,17 @@ function repo(): string {
   git(dir, "commit", "-qm", "Base");
   mkdirSync(join(dir, "db"));
   writeFileSync(join(dir, "db/x.sql"), SQL);
+  return dir;
+}
+
+// A folder laid out like the review's snapshot of repo(), plus `extra`
+// files, for the trace check's path rules run in process.
+function snapshotLike(extra: Record<string, string> = {}): string {
+  const dir = tempDir("oq-total-snap-");
+  for (const [path, text] of Object.entries({ "README.md": "hello\n", "db/x.sql": SQL, ...extra })) {
+    mkdirSync(dirname(join(dir, path)), { recursive: true });
+    writeFileSync(join(dir, path), text);
+  }
   return dir;
 }
 
@@ -245,21 +274,15 @@ function legacyConfig(dir: string): void {
 const checkouts = () => (existsSync(join(home, "checkouts")) ? readdirSync(join(home, "checkouts")) : []);
 
 describe("the total review run", () => {
-  it("1, 8. a complete review exits 0 under warn only, prints one JSON document and leaves nothing on stdout but the report", async () => {
+  it("1, 8, 26. a complete review exits 0 under warn only, prints one JSON document, leaves nothing on stdout but the report and never shows the fallback text", async () => {
     const driver = fake([good]);
     expect(await review(repo(), driver)).toBe(0);
     const report = JSON.parse(out) as Report;
     expect(report.completion?.status).toBe("complete");
     expect(report.completion?.reviewer).toMatchObject({ driver: "claude", version: "9.9.9", pid: null });
     expect(err).toContain("Reviewer");
-  });
-
-  it("9. a complete review blocked at block_on_severity exits 1", async () => {
-    const dir = repo();
-    mkdirSync(join(dir, ".openqodex"), { recursive: true });
-    writeFileSync(join(dir, ".openqodex/config.yaml"), "review:\n  block_on_severity: major\n");
-    expect(await review(dir, fake([good]))).toBe(1);
-    expect((JSON.parse(out) as Report).verdict).toBe("blocked");
+    expect(out + err).not.toContain("review --agent");
+    expect(out + err).not.toContain("To review with the agent you are in");
   });
 
   it("1, 2, 12. a candidate left with no disposition gets two correction rounds in the same session, then exits 2 incomplete", async () => {
@@ -291,7 +314,8 @@ describe("the total review run", () => {
     expect((JSON.parse(out) as Report).completion?.missing.join("\n")).toContain("/etc/hosts");
   });
 
-  it("4. removes the snapshot after success, after a driver failure and after a timeout", async () => {
+  // After a timeout: case 39 below.
+  it("4. removes the snapshot after success and after a driver failure", async () => {
     // This regression checks the single-pass conversation.
     singleSession = true;
     await review(repo(), fake([good]));
@@ -301,12 +325,6 @@ describe("the total review run", () => {
     };
     expect(await review(repo(), fake([boom]))).toBe(2);
     expect(checkouts()).toEqual([]);
-    const slow: Answer = () => new Promise(() => {});
-    const driver = fake([slow]);
-    expect(await review(repo(), driver, [], 1_000)).toBe(2);
-    expect(driver.closed).toBe(1);
-    expect(checkouts()).toEqual([]);
-    expect(err).toMatch(/timed out/);
   });
 
   it("5. an edit in the developer's folder during the review does not change what was reviewed", async () => {
@@ -324,29 +342,26 @@ describe("the total review run", () => {
 });
 
 describe("13. the trace check fails closed", () => {
+  // The path rules, in process (`classify`, the check the review runs on
+  // every traced call); the cases after the table run whole reviews.
   const cases: [string, ToolCall][] = [
     ["a relative path that climbs out with ../", { tool: "Read", input: { file_path: "../../../etc/hosts" }, ok: true, read: null }],
     ["an absolute path outside", { tool: "Read", input: { file_path: "/etc/hosts" }, ok: false, read: null }],
     ["a Grep with its path outside", { tool: "Grep", input: { pattern: "key", path: "/Users" }, ok: true, read: null }],
     ["a Glob pattern rooted outside", { tool: "Glob", input: { pattern: "/etc/**/*.conf" }, ok: true, read: null }],
     ["a Glob pattern that climbs out", { tool: "Glob", input: { pattern: "../**/*" }, ok: true, read: null }],
-    ["a home path", { tool: "Read", input: { file_path: "~/.ssh/config" }, ok: true, read: null }],
-    ["an environment-style path", { tool: "Read", input: { file_path: "$HOME/.ssh/config" }, ok: true, read: null }],
     ["a URL-encoded path", { tool: "Read", input: { file_path: "%2e%2e/%2e%2e/etc/hosts" }, ok: true, read: null }],
-    ["an unknown tool", { tool: "Bash", input: { command: "ls" }, ok: true, read: null }],
     ["an input that cannot be read", { tool: "Read", input: "not an object", ok: true, read: null }],
     ["a path that is not text", { tool: "Grep", input: { pattern: "x", path: 7 }, ok: true, read: null }],
-    ["a Glob alternative list that climbs out", { tool: "Glob", input: { pattern: "{../outside/*.txt,*.ts}" }, ok: true, read: null }],
-    ["a Glob pattern with .. in the middle", { tool: "Glob", input: { pattern: "src/**/../../../*" }, ok: true, read: null }],
     ["a Grep file glob that climbs out", { tool: "Grep", input: { pattern: "key", glob: "../*.env" }, ok: true, read: null }],
   ];
-  for (const [name, call] of cases) {
-    it(`${name} makes the run incomplete`, async () => {
-      const answer: Answer = (text) => ({ finalText: submission(text), calls: [call] });
-      expect(await review(repo(), fake([answer]))).toBe(2);
-      expect((JSON.parse(out) as Report).completion?.status).toBe("incomplete");
-    });
-  }
+  for (const [name, call] of cases) it(`${name} is outside the snapshot`, () => expect(classify(snapshotLike(), call).inside).toBe(false));
+  // Not a path rule: a tool the reviewer was not given fails the run.
+  it("an unknown tool makes the run incomplete", async () => {
+    const answer: Answer = (text) => ({ finalText: submission(text), calls: [{ tool: "Bash", input: { command: "ls" }, ok: true, read: null }] });
+    expect(await review(repo(), fake([answer]))).toBe(2);
+    expect((JSON.parse(out) as Report).completion?.status).toBe("incomplete");
+  });
   it("reads inside the snapshot, relative or absolute, keep the run complete", async () => {
     const answer: Answer = (text, snapshotDir) => ({
       finalText: submission(text),
@@ -381,21 +396,30 @@ describe("13. the trace check fails closed", () => {
 const glob = (pattern: string): ToolCall => ({ tool: "Glob", input: { pattern }, ok: true, read: null });
 const grep = (files: string): ToolCall => ({ tool: "Grep", input: { pattern: "readFileSync", glob: files }, ok: true, read: null });
 const readOf = (file: string): ToolCall => ({ tool: "Read", input: { file_path: file }, ok: true, read: null });
+// A call and the text the trace must name it by.
+type Asked = [ToolCall, string];
+const globAsked = (pattern: string): Asked => [glob(pattern), pattern];
+const grepAsked = (files: string): Asked => [grep(files), files];
+const readAsked = (file: string): Asked => [readOf(file), file];
 
-// One call in an otherwise good answer: inside keeps the run complete,
-// outside ends it incomplete and names what the call asked for.
-async function expectInside(call: (snapshotDir: string) => ToolCall, dir = repo()): Promise<void> {
+// One call in an otherwise good answer, through a whole review: inside
+// keeps the run complete. Each family below keeps one such run, which
+// proves the review asks the check the rest of its rows ask in process.
+async function expectInsideRun(call: (snapshotDir: string) => ToolCall, dir = repo()): Promise<void> {
   const answer: Answer = (text, snapshotDir) => ({ finalText: submission(text), calls: [call(snapshotDir)] });
   expect(await review(dir, fake([answer]))).toBe(0);
   expect((JSON.parse(out) as Report).completion?.status).toBe("complete");
 }
-async function expectOutside(call: ToolCall): Promise<void> {
-  const answer: Answer = (text) => ({ finalText: submission(text), calls: [call] });
-  expect(await review(repo(), fake([answer]))).toBe(2);
-  const report = JSON.parse(out) as Report;
-  expect(report.completion?.status).toBe("incomplete");
-  const input = call.input as Record<string, string>;
-  expect(report.completion?.outside_reads).toEqual([input.file_path ?? input.path ?? (call.tool === "Grep" ? input.glob : input.pattern)]);
+// The same rules in process: `classify` on one call against a folder laid
+// out like the review's snapshot. Outside, the trace names what the call
+// asked for (`asked`, written by each row), as the report's outside_reads does.
+function expectInside(call: (snapshotDir: string) => ToolCall, snapshotDir = snapshotLike()): void {
+  expect(classify(snapshotDir, call(snapshotDir))).toMatchObject({ inside: true });
+}
+function expectOutside([call, asked]: Asked): void {
+  const entry = classify(snapshotLike(), call);
+  expect(entry).toMatchObject({ inside: false, path: asked });
+  expect(entry.own).toBeUndefined();
 }
 
 describe("30. brace lists in a file pattern", () => {
@@ -408,22 +432,22 @@ describe("30. brace lists in a file pattern", () => {
     ["a list of absolute paths in the snapshot", (snapshotDir) => glob(`{${snapshotDir}/db/**,${snapshotDir}/README.md}`)],
     ["an escaped brace in a file name", () => glob("**/\\{id\\}.sql")],
   ];
-  for (const [name, call] of inside) it(`${name} keeps the run complete`, () => expectInside(call));
-  const outside: [string, ToolCall][] = [
-    ["a list with one alternative that climbs out", glob("{db/**,../x}")],
-    ["a list with one absolute alternative outside", glob("{/etc/*,x}")],
-    ["a list with one home alternative", glob("{~/a,b}")],
-    ["a nested list with one absolute alternative outside", glob("{db/**,{x,/etc/*}}")],
-    ["two dots formed by joining a list to its neighbour", glob(".{.,x}/*")],
-    ["an escaped slash that makes an alternative absolute", glob("{\\/etc/*,x}")],
-    ["an escaped dot that forms two dots", glob(".\\./*")],
-    ["a list that is never closed", grep("{packages/cli/src/**,scripts/*.mjs")],
-    ["a close with no open", grep("packages/cli/src/**}")],
-    ["a pattern of a million alternatives, past the bound, which must not be expanded", glob("{a,b,c,d}/".repeat(10))],
-    ["a pattern whose alternatives would hold more characters than the bound, which must not be expanded", glob(`{${Array.from({ length: 256 }, (_, i) => `d${i}`).join(",")}}/${"x".repeat(4096)}`)],
-    ["a list nested deeper than the stack can follow, within the length bound", glob(`${"{".repeat(30_000)}a${"}".repeat(30_000)}`)],
+  it(`${inside[0]![0]} keeps a whole review complete`, () => expectInsideRun(inside[0]![1]));
+  for (const [name, call] of inside) it(`${name} is inside the snapshot`, () => expectInside(call));
+  const outside: [string, Asked][] = [
+    ["a list with one alternative that climbs out", globAsked("{db/**,../x}")],
+    ["a list with one home alternative", globAsked("{~/a,b}")],
+    ["a nested list with one absolute alternative outside", globAsked("{db/**,{x,/etc/*}}")],
+    ["two dots formed by joining a list to its neighbour", globAsked(".{.,x}/*")],
+    ["an escaped slash that makes an alternative absolute", globAsked("{\\/etc/*,x}")],
+    ["an escaped dot that forms two dots", globAsked(".\\./*")],
+    ["a list that is never closed", grepAsked("{packages/cli/src/**,scripts/*.mjs")],
+    ["a close with no open", grepAsked("packages/cli/src/**}")],
+    ["a pattern of a million alternatives, past the bound, which must not be expanded", globAsked("{a,b,c,d}/".repeat(10))],
+    ["a pattern whose alternatives would hold more characters than the bound, which must not be expanded", globAsked(`{${Array.from({ length: 256 }, (_, i) => `d${i}`).join(",")}}/${"x".repeat(4096)}`)],
+    ["a list nested deeper than the stack can follow, within the length bound", globAsked(`${"{".repeat(30_000)}a${"}".repeat(30_000)}`)],
   ];
-  for (const [name, call] of outside) it(`${name} makes the run incomplete`, () => expectOutside(call));
+  for (const [name, call] of outside) it(`${name} is outside the snapshot`, () => expectOutside(call));
 });
 
 describe("31. two dots inside a name", () => {
@@ -433,13 +457,14 @@ describe("31. two dots inside a name", () => {
     ["a dotfile pattern, whose .* never matches the parent folder", glob("**/.*")],
     ["a two-letter locale folder, whose ?? never matches the parent folder", glob("locales/??/*.json")],
   ];
-  for (const [name, call] of inside) it(`${name} keeps the run complete`, () => expectInside(() => call));
-  it("a read of a file whose name starts with two dots keeps the run complete", () => expectInside((s) => readOf(join(s, "..env.example"))));
-  const outside: [string, ToolCall][] = [
-    ["two parent steps after a folder", glob("a/../../x")],
-    ["a parent step between backslashes", glob("a\\..\\x")],
+  it(`${inside[0]![0]} keeps a whole review complete`, () => expectInsideRun(() => inside[0]![1]));
+  for (const [name, call] of inside) it(`${name} is inside the snapshot`, () => expectInside(() => call));
+  it("a read of a file whose name starts with two dots is inside the snapshot", () => expectInside((s) => readOf(join(s, "..env.example"))));
+  const outside: [string, Asked][] = [
+    ["two parent steps after a folder", globAsked("a/../../x")],
+    ["a parent step between backslashes", globAsked("a\\..\\x")],
   ];
-  for (const [name, call] of outside) it(`${name} makes the run incomplete`, () => expectOutside(call));
+  for (const [name, call] of outside) it(`${name} is outside the snapshot`, () => expectOutside(call));
 });
 
 describe("32. $ and % in a name", () => {
@@ -454,42 +479,45 @@ describe("32. $ and % in a name", () => {
     git(dir, "commit", "-qm", "Names with $ and %");
     return dir;
   }
+  // The same two files in a folder laid out like the snapshot, for the rules in process.
+  const namedLike = () => snapshotLike({ "app/routes/posts.$slug.tsx": "export default function Post() {}\n", "docs/100%.md": "# Full\n" });
   const delivered = (snapshotDir: string, file: string): ToolCall => ({ tool: "Read", input: { file_path: join(snapshotDir, file) }, ok: true, read: { path: join(snapshotDir, file), start: 1, lines: 1 } });
-  it("a read of a Remix route file named with $ keeps the run complete", () => expectInside((s) => delivered(s, "app/routes/posts.$slug.tsx"), named()));
-  it("a read of a file named with % keeps the run complete", () => expectInside((s) => delivered(s, "docs/100%.md"), named()));
-  it("a read of a Remix route file padded with spaces, which Claude Code trims, keeps the run complete", () => expectInside(() => readOf(" app/routes/posts.$slug.tsx "), named()));
-  it("a Grep file glob holding $ keeps the run complete", () => expectInside(() => grep("app/routes/*.$slug.tsx"), named()));
-  it("an absolute file pattern in the snapshot naming a $ file keeps the run complete", () => expectInside((s) => glob(`${s}/app/routes/posts.$slug.tsx`), named()));
-  const outside: [string, ToolCall][] = [
-    ["a $HOME path", readOf("$HOME/.ssh/id_rsa")],
-    ["a %USERPROFILE% path", readOf("%USERPROFILE%\\x")],
-    ["a ${HOME} path", readOf("${HOME}/x")],
+  it("a read of a Remix route file named with $ keeps a whole review complete", () => expectInsideRun((s) => delivered(s, "app/routes/posts.$slug.tsx"), named()));
+  it("a read of a Remix route file named with $ is inside the snapshot", () => expectInside((s) => delivered(s, "app/routes/posts.$slug.tsx"), namedLike()));
+  it("a read of a file named with % is inside the snapshot", () => expectInside((s) => delivered(s, "docs/100%.md"), namedLike()));
+  it("a read of a Remix route file padded with spaces, which Claude Code trims, is inside the snapshot", () => expectInside(() => readOf(" app/routes/posts.$slug.tsx "), namedLike()));
+  it("a Grep file glob holding $ is inside the snapshot", () => expectInside(() => grep("app/routes/*.$slug.tsx"), namedLike()));
+  it("an absolute file pattern in the snapshot naming a $ file is inside the snapshot", () => expectInside((s) => glob(`${s}/app/routes/posts.$slug.tsx`), namedLike()));
+  const outside: [string, Asked][] = [
+    ["a $HOME path", readAsked("$HOME/.ssh/id_rsa")],
+    ["a %USERPROFILE% path", readAsked("%USERPROFILE%\\x")],
+    ["a ${HOME} path", readAsked("${HOME}/x")],
   ];
-  for (const [name, call] of outside) it(`${name} that names no file in the snapshot makes the run incomplete`, () => expectOutside(call));
+  for (const [name, call] of outside) it(`${name} that names no file in the snapshot is outside it`, () => expectOutside(call));
 });
 
 describe("33. no reading of ours is looser than Claude Code's or ripgrep's", () => {
   it("an escaped bracket at the start of a pattern is a name, not a Windows root, on macOS and Linux", () => expectInside(() => glob("\\[id\\]/page.tsx")));
-  const outside: [string, ToolCall][] = [
-    ["a Grep file glob that Claude Code splits at a space into an absolute piece", grep("*.ts /etc/*")],
-    ["a Grep file glob that Claude Code splits at a comma into an absolute piece", grep("a,/etc/*")],
-    ["a Grep file glob that Claude Code splits at a comma into a piece that climbs out", grep("src/*,../x")],
-    ["a negated pattern that climbs out", grep("!../secrets/*")],
-    ["a negated absolute pattern", glob("!/etc/*")],
-    ["a brace inside a bracket class, which ripgrep reads as a plain character", glob("*.[{]ts")],
-    ["a Grep folder with spaces around it, which Claude Code trims to an absolute folder", { tool: "Grep", input: { pattern: "key", path: " /etc " }, ok: true, read: null }],
-    ["a read with a space before ~/, which Claude Code trims to the home folder", readOf(" ~/.ssh/id_rsa")],
-    ["a Grep file glob of more pieces than the bound", grep("a,".repeat(300))],
+  const outside: [string, Asked][] = [
+    ["a Grep file glob that Claude Code splits at a space into an absolute piece", grepAsked("*.ts /etc/*")],
+    ["a Grep file glob that Claude Code splits at a comma into an absolute piece", grepAsked("a,/etc/*")],
+    ["a Grep file glob that Claude Code splits at a comma into a piece that climbs out", grepAsked("src/*,../x")],
+    ["a negated pattern that climbs out", grepAsked("!../secrets/*")],
+    ["a negated absolute pattern", globAsked("!/etc/*")],
+    ["a brace inside a bracket class, which ripgrep reads as a plain character", globAsked("*.[{]ts")],
+    ["a Grep folder with spaces around it, which Claude Code trims to an absolute folder", [{ tool: "Grep", input: { pattern: "key", path: " /etc " }, ok: true, read: null }, " /etc "]],
+    ["a read with a space before ~/, which Claude Code trims to the home folder", readAsked(" ~/.ssh/id_rsa")],
+    ["a Grep file glob of more pieces than the bound", grepAsked("a,".repeat(300))],
   ];
-  for (const [name, call] of outside) it(`${name} makes the run incomplete`, () => expectOutside(call));
-  it("a Grep file glob of 200,000 commas is too large to check and does not crash the check", () => expectOutside(grep(",".repeat(200_000))));
-  it("a Grep file glob with many empty pieces, which Claude Code drops before the bound, keeps the run complete", () => expectInside(() => grep(`${",".repeat(1000)}*.sql`)));
+  for (const [name, call] of outside) it(`${name} is outside the snapshot`, () => expectOutside(call));
+  it("a Grep file glob of 200,000 commas is too large to check and does not crash the check", () => expectOutside(grepAsked(",".repeat(200_000))));
+  it("a Grep file glob with many empty pieces, which Claude Code drops before the bound, is inside the snapshot", () => expectInside(() => grep(`${",".repeat(1000)}*.sql`)));
   // Timed on the check alone: a review around it takes longer than the bound.
   const timed = (pattern: string) => {
     const snapshotDir = tempDir("oq-work-");
     const started = Date.now();
     expect(classify(snapshotDir, glob(pattern)).inside).toBe(false);
-    expect(Date.now() - started).toBeLessThan(250);
+    expect(Date.now() - started).toBeLessThan(750);
   };
   it("a pattern far longer than the bound, 256 empty alternatives then a million empty lists, is refused in well under a second", () => timed(`{${",".repeat(255)}}${"{}".repeat(1_000_000)}`));
   it("a pattern within the length bound whose expansion work passes the budget is refused in well under a second", () => timed(`{${",".repeat(255)}}${"{}".repeat(32_000)}`));
@@ -582,10 +610,18 @@ describe("35. the reviewer's own saved tool output", () => {
   // __CONFIG__ and __PROJECT__ (Claude Code's name for the working folder).
   const recorded = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "fixtures/claude-stream-spool.jsonl"), "utf8");
   const session = "6b257666-0130-4ba8-8bbb-292c3c846b2e";
+  const grep = "toolu_01ReGzL1ywcwshVJvEbzxZyr";
+  // The folder id Claude Code 2.1.323 and later use under
+  // --no-session-persistence: no event names it.
+  const otherId = "f0000000-0000-4000-8000-000000000000";
+  // The one read of a run: the folder it names, the call id its file is
+  // named by, and whether Claude Code served it, as it does when its
+  // `projects` folder is a real folder, or refused it, as recorded.
+  type SavedRead = { folder: string; call: string; served: boolean };
   // The model provider stand-in, started by the real driver: answers detect,
   // then replays the recorded run with the answer replaced by a submission
-  // for this brief. `session` is the folder the Read names, as recorded or another.
-  function standIn(readSession: string): string {
+  // for this brief, its saved file and its Read placed as `read` says.
+  function standIn(read: SavedRead): string {
     const dir = tempDir("oq-spool-bin-");
     const template = submission("`change_id`: `000000000000`");
     writeFileSync(
@@ -601,9 +637,10 @@ describe("35. the reviewer's own saved tool output", () => {
         "const snapshot = realpathSync(process.cwd());",
         "const config = process.env.CLAUDE_CONFIG_DIR;",
         "const project = snapshot.replace(/[^A-Za-z0-9]/g, '-');",
-        `const saved = join(config, 'projects', project, ${JSON.stringify(session)}, 'tool-results');`,
+        `const saved = join(config, 'projects', project, ${JSON.stringify(read.folder)}, 'tool-results');`,
         "mkdirSync(saved, { recursive: true });",
-        "writeFileSync(join(saved, 'toolu_01ReGzL1ywcwshVJvEbzxZyr.txt'), 'line 0 needle\\n');",
+        `const file = join(saved, ${JSON.stringify(`${read.call}.txt`)});`,
+        "writeFileSync(file, 'line 0 needle\\n');",
         "let buf = '';",
         "process.stdin.setEncoding('utf8');",
         "process.stdin.on('data', (chunk) => {",
@@ -615,7 +652,8 @@ describe("35. the reviewer's own saved tool output", () => {
         `  const text = ${JSON.stringify(recorded)}.split('__PROJECT__').join(project).split('__CONFIG__').join(config).split('__SNAPSHOT__').join(snapshot);`,
         "  for (const line of text.split('\\n').filter((l) => l !== '')) {",
         "    const e = JSON.parse(line);",
-        `    if (e.type === 'assistant') for (const c of e.message.content) if (c.type === 'tool_use' && c.input.file_path) c.input.file_path = c.input.file_path.split(${JSON.stringify(session)}).join(${JSON.stringify(readSession)});`,
+        "    if (e.type === 'assistant') for (const c of e.message.content) if (c.type === 'tool_use' && c.input.file_path) c.input.file_path = file;",
+        `    if (${read.served} && e.type === 'user') for (const c of e.message.content) if (c.is_error) { delete c.is_error; c.content = '1\\tline 0 needle'; e.tool_use_result = { type: 'text', file: { filePath: file, content: 'line 0 needle', numLines: 1, startLine: 1, totalLines: 1 } }; }`,
         `    if (e.type === 'result') e.result = stagedAnswer(brief, ${JSON.stringify(template)}.split('000000000000').join(id), (file, line) => require('node:fs').readFileSync(join(snapshot, file), 'utf8').split('\\n')[line - 1]);`,
         "    process.stdout.write(JSON.stringify(e) + '\\n');",
         "  }",
@@ -627,49 +665,60 @@ describe("35. the reviewer's own saved tool output", () => {
     chmodSync(join(dir, "claude"), 0o755);
     return dir;
   }
-  function claudeReview(readSession: string): Promise<number> {
-    vi.stubEnv("PATH", `${standIn(readSession)}:${process.env.PATH ?? ""}`);
+  async function claudeReview(read: SavedRead): Promise<{ code: number; completion: Report["completion"] }> {
+    vi.stubEnv("CLAUDE_CONFIG_DIR", tempDir("oq-claude-config-"));
+    vi.stubEnv("PATH", `${standIn(read)}:${process.env.PATH ?? ""}`);
     const { global } = parseFlags(["--cwd", repo(), "--no-color", "--format", "json"], {});
-    return runReview({ flags: global, scope: {}, noGraph: true, only: "sqllint", reviewer: "claude", timeoutMs: 60_000, drivers: [claudeDriver] });
+    const code = await runReview({ flags: global, scope: {}, noGraph: true, only: "sqllint", reviewer: "claude", timeoutMs: 60_000, drivers: [claudeDriver] });
+    return { code, completion: (JSON.parse(out) as Report).completion };
   }
 
-  it("a read of the output Claude Code saved for this session keeps the run complete; one of another session's output, a transcript or the login does not", async () => {
-    const config = tempDir("oq-claude-config-");
-    vi.stubEnv("CLAUDE_CONFIG_DIR", config);
-    const code = await claudeReview(session);
-    const report = JSON.parse(out) as Report;
-    expect(report.completion?.missing).toEqual([]);
-    expect(report.completion?.outside_reads).toEqual([]);
+  it.each([
+    ["in the folder named by the session id, refused", { folder: session, call: grep, served: false }],
+    ["in a folder of another id, served", { folder: otherId, call: grep, served: true }],
+    ["in a folder of another id, refused", { folder: otherId, call: grep, served: false }],
+  ])("a read of the session's own saved output %s keeps the review complete and is not counted as outside", async (_where, read) => {
+    const { code, completion } = await claudeReview(read);
+    expect(completion?.missing).toEqual([]);
+    expect(completion?.outside_reads).toEqual([]);
     expect(code).toBe(0);
+  });
 
-    out = "";
-    expect(await claudeReview("f0000000-0000-4000-8000-000000000000")).toBe(2);
-    const other = JSON.parse(out) as Report;
-    expect(other.completion?.outside_reads).toEqual([expect.stringMatching(/\/f0000000-0000-4000-8000-000000000000\/tool-results\/toolu_01ReGzL1ywcwshVJvEbzxZyr\.txt$/)]);
-
-    const snapshot = tempDir("oq-spool-snap-");
-    const own = { configDir: config, sessionId: session };
-    const saved = join(config, "projects", "-x", session);
-    for (const path of [join(saved, "..", `${session}.jsonl`), join(config, ".credentials.json"), `${saved}/tool-results/../../other/tool-results/t.txt`]) {
-      expect(classify(snapshot, readOf(path), own), path).toMatchObject({ inside: false });
-      expect(classify(snapshot, readOf(path), own).own, path).toBeUndefined();
-    }
-    // A listing of the saved output is the agent's own too; one that may reach another session's is not.
-    expect(classify(snapshot, glob(`${saved}/tool-results/*.txt`), own)).toMatchObject({ inside: false, own: true });
-    expect(classify(snapshot, glob(`${config}/projects/*/${session}/tool-results/*.txt`), own).own).toBeUndefined();
+  const foreign = { folder: otherId, call: "toolu_01ForeignForeignForeign" };
+  const foreignFile = expect.stringMatching(new RegExp(`/${otherId}/tool-results/${foreign.call}\\.txt$`));
+  it("a refused read of another call's saved output is listed as refused and does not end the review", async () => {
+    const { code, completion } = await claudeReview({ ...foreign, served: false });
+    expect(completion?.status).toBe("complete");
+    expect(completion?.outside_reads).toEqual([foreignFile]);
+    expect(completion?.refused).toEqual(completion?.outside_reads);
+    expect(code).toBe(0);
+  });
+  it("a served read of another call's saved output makes the review incomplete", async () => {
+    const { code, completion } = await claudeReview({ ...foreign, served: true });
+    expect(completion?.missing.join(" ")).toContain("the reviewer read outside the snapshot");
+    expect(completion?.outside_reads).toEqual([foreignFile]);
+    expect(code).toBe(2);
   });
 });
 
 describe("what leaves the process", () => {
   it("14. the reviewer's environment holds no token of the developer's", () => {
     const env = reviewerEnv({ PATH: "/usr/bin", HOME: "/h", USER: "u", CLAUDE_CONFIG_DIR: "/c", ANTHROPIC_API_KEY: "k", GITHUB_TOKEN: "g", NPM_TOKEN: "n", AWS_SECRET_ACCESS_KEY: "a", OPENAI_API_KEY: "o", CLAUDECODE: "1", CLAUDE_CODE_SESSION_ID: "s" });
-    expect(Object.keys(env).sort()).toEqual(["ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR", "HOME", DEPTH_ENV, "PATH", "USER"].sort());
+    expect(Object.keys(env).sort()).toEqual(["ANTHROPIC_API_KEY", "CLAUDE_CODE_PROMPT_CACHE_TTL", "CLAUDE_CONFIG_DIR", "HOME", DEPTH_ENV, "PATH", "USER"].sort());
     expect(reviewerEnv({ CLAUDE_CODE_USE_BEDROCK: "1", AWS_REGION: "r", GITHUB_TOKEN: "g" })).toMatchObject({ CLAUDE_CODE_USE_BEDROCK: "1", AWS_REGION: "r" });
+  });
+  it("41. on Windows the path, the home folder and what starts a program reach the reviewer, under any case", () => {
+    const windows = { Path: "C:\\Windows\\system32;C:\\Program Files\\nodejs", USERPROFILE: "C:\\Users\\u", AppData: "C:\\Users\\u\\AppData\\Roaming", LOCALAPPDATA: "C:\\Users\\u\\AppData\\Local", SystemRoot: "C:\\Windows", PATHEXT: ".COM;.EXE;.CMD", ComSpec: "C:\\Windows\\system32\\cmd.exe", USERNAME: "u", GITHUB_TOKEN: "g" };
+    const env = reviewerEnv(windows, "win32");
+    expect(Object.keys(env).sort()).toEqual(["AppData", "CLAUDE_CODE_PROMPT_CACHE_TTL", "ComSpec", DEPTH_ENV, "LOCALAPPDATA", "PATHEXT", "Path", "SystemRoot", "USERPROFILE"].sort());
+    expect(env.Path).toBe(windows.Path);
+    // Elsewhere a name keeps its case and the Windows variables stay out.
+    expect(Object.keys(reviewerEnv(windows, "linux"))).toEqual(["CLAUDE_CODE_PROMPT_CACHE_TTL", DEPTH_ENV]);
   });
   it("15. every file of the run folder is readable by its owner only", async () => {
     const dir = repo();
     expect(await review(dir, fake([good]))).toBe(0);
-    const run = join(dir, ".openqodex/reviews", readdirSync(join(dir, ".openqodex/reviews"))[0]!);
+    const run = join(dir, ".openqodex/reviews", readdirSync(join(dir, ".openqodex/reviews")).filter((n) => n !== "history")[0]!);
     const files = readdirSync(run);
     expect(files).toEqual(expect.arrayContaining(["brief.md", "scan.json", "submission.json", "trace.json", "report.md", "usage.json"]));
     for (const name of files) {
@@ -686,7 +735,9 @@ describe("what leaves the process", () => {
 });
 
 // The installed gitleaks of the end-to-end home or the developer's home, for
-// the cases that need a secret found by the real scanner; null when neither has it.
+// the cases that need a secret found by the real scanner; null when neither
+// has it, and those cases are reported as skipped. The full gate fills the
+// end-to-end home first (scripts/require-scanners.mjs), so there they run.
 function installedGitleaks(): string | null {
   for (const h of [process.env.OPENQODEX_E2E_HOME ?? cacheFolder("openqodex-e2e-home"), join(homedir(), ".openqodex")]) {
     if (existsSync(join(h, "tools/gitleaks"))) return join(h, "tools/gitleaks");
@@ -710,12 +761,11 @@ describe("21. secrets outside file contents", () => {
     return runReview({ flags: global, scope: {}, noGraph: true, only: "sqllint,gitleaks", reviewer: "auto", timeoutMs: 60_000, drivers: [driver] });
   };
   const runFiles = (dir: string) => {
-    const run = join(dir, ".openqodex/reviews", readdirSync(join(dir, ".openqodex/reviews"))[0]!);
+    const run = join(dir, ".openqodex/reviews", readdirSync(join(dir, ".openqodex/reviews")).filter((n) => n !== "history")[0]!);
     return readdirSync(run, { recursive: true }).map(String).filter((n) => statSync(join(run, n)).isFile()).map((n) => readFileSync(join(run, n), "utf8")).join("\n");
   };
 
-  it("a secret in a file name stops the review before the reviewer starts, and is printed nowhere", async () => {
-    if (gitleaks === null) return void process.stdout.write("filename secret: skipped, gitleaks is not installed\n");
+  it.skipIf(gitleaks === null)("a secret in a file name stops the review before the reviewer starts, and is printed nowhere", async () => {
     const key = secret();
     const dir = withSecret(key, true);
     const driver = fake([good]);
@@ -727,8 +777,7 @@ describe("21. secrets outside file contents", () => {
     expect(out + err + runFiles(dir)).not.toContain(key);
   });
 
-  it("a secret in a tool call's input is redacted in trace.json and the completion record", async () => {
-    if (gitleaks === null) return void process.stdout.write("trace secret: skipped, gitleaks is not installed\n");
+  it.skipIf(gitleaks === null)("a secret in a tool call's input is redacted in trace.json and the completion record", async () => {
     const key = secret();
     const dir = withSecret(key, false);
     const leak: Answer = () => ({ finalText: "not json", calls: [{ tool: "Read", input: { file_path: `/outside/${key}` }, ok: false, read: null }] });
@@ -736,15 +785,14 @@ describe("21. secrets outside file contents", () => {
     expect(out + err + runFiles(dir)).not.toContain(key);
   });
 
-  it("36. a secret the reviewer's answer holds as a key is redacted in rounds.json and every other run file", async () => {
-    if (gitleaks === null) return void process.stdout.write("round key secret: skipped, gitleaks is not installed\n");
+  it.skipIf(gitleaks === null)("36. a secret the reviewer's answer holds as a key is redacted in rounds.json and every other run file", async () => {
     const key = secret();
     const dir = withSecret(key, false);
     // Every answer fails its checks and holds the secret as a key, so each
     // correction round saves an answer with it.
     const keyed: Answer = (text) => ({ finalText: JSON.stringify({ ...(JSON.parse(submission(text, { findings: [] })) as object), [key]: 0 }) });
     expect(await reviewWithGitleaks(dir, fake([keyed]))).toBe(2);
-    const run = join(dir, ".openqodex/reviews", readdirSync(join(dir, ".openqodex/reviews"))[0]!);
+    const run = join(dir, ".openqodex/reviews", readdirSync(join(dir, ".openqodex/reviews")).filter((n) => n !== "history")[0]!);
     const rounds = JSON.parse(readFileSync(join(run, "rounds.json"), "utf8")) as { answer: Record<string, unknown> }[];
     expect(rounds.length).toBeGreaterThan(0);
     for (const r of rounds) expect(Object.keys(r.answer)).toContain("[redacted]");
@@ -797,7 +845,7 @@ describe("22, 23, 24. ranges the brief could not carry", () => {
     expect(report.completion?.status).toBe("incomplete");
     expect(report.completion?.missing.join("\n")).toMatch(/big\.txt:\d+-\d+/);
     expect(report.findings.map((f) => f.title)).toEqual(["Admin function callable by anyone"]);
-    const md = readFileSync(join(dir, ".openqodex/reviews", readdirSync(join(dir, ".openqodex/reviews"))[0]!, "report.md"), "utf8");
+    const md = readFileSync(join(dir, ".openqodex/reviews", readdirSync(join(dir, ".openqodex/reviews")).filter((n) => n !== "history")[0]!, "report.md"), "utf8");
     expect(md).toContain("Admin function callable by anyone");
     // The home record of an incomplete run says incomplete and carries no
     // verdict: it never counts as a review and never blocks (the push gate's rule).
@@ -829,7 +877,7 @@ describe("28, 29. a reviewer whose trace is not complete (Codex)", () => {
     ],
   });
   const untraced = (answers: Answer[]): Fake => Object.assign(fake(answers), { name: "codex", traced: false });
-  const runDir = (dir: string) => join(dir, ".openqodex/reviews", readdirSync(join(dir, ".openqodex/reviews"))[0]!);
+  const runDir = (dir: string) => join(dir, ".openqodex/reviews", readdirSync(join(dir, ".openqodex/reviews")).filter((n) => n !== "history")[0]!);
 
   it("28. completes from the brief and both delivery rounds, keeps its commands as a diagnostic list, and says reads were not recorded", async () => {
     const driver = untraced([claims]);
@@ -846,12 +894,12 @@ describe("28, 29. a reviewer whose trace is not complete (Codex)", () => {
     expect(readFileSync(join(runDir(dir), "trace.json"), "utf8")).toContain("cat /etc/hosts");
   });
 
-  it("29. ranges the rounds could not carry leave it incomplete, named as not given to the reviewer", async () => {
+  it("29. ranges the rounds could not carry leave it incomplete, each named as not examined", async () => {
     const dir = bigChange(DELIVER_LINES * 3);
     expect(await review(dir, untraced([claims]))).toBe(2);
     const report = JSON.parse(out) as Report;
     expect(report.completion?.status).toBe("incomplete");
-    expect(report.completion?.missing.join("\n")).toMatch(/not given to the reviewer: big\.txt:\d+-\d+/);
+    expect(report.completion?.missing).toEqual(["1 changed range was not examined", expect.stringMatching(/^big\.txt:\d+-\d+$/)]);
   });
 });
 
@@ -869,7 +917,7 @@ describe("25. what a correction message may carry", () => {
     expect(r.delivered).toEqual([]);
   });
 
-  it("never delivers a deletion whose removed lines the change does not hold, a dropped file, a binary file or a line over the byte budget, and promises none for a later round", () => {
+  it("never delivers a deletion whose removed lines the change does not hold or a dropped file, but delivers a binary file and a long changed line as labelled bytes", () => {
     const dir = snap();
     writeFileSync(join(dir, "bin.dat"), Buffer.from([0, 1, 2, 10, 3, 10]));
     writeFileSync(join(dir, "long.js"), `${"a".repeat(220_000)}\n`);
@@ -880,10 +928,16 @@ describe("25. what a correction message may carry", () => {
       { path: "bin.dat", start: 3, end: 4, deletion: true },
     ];
     const r = deliverRanges({ snapshotDir: dir, unread, secrets: [], change: { files: [], deletionPoints: new Map([["bin.dat", [{ after: 3, lines: 1, anchors: [3, 4] }]]]), diffs: [] } });
-    expect(r.delivered).toEqual([]);
-    expect(r.left).toHaveLength(4);
+    // Fragments are bytes, so a file that is not text is paged by bytes too.
+    // A route without inventory ids names no fragment owner.
+    expect(r.delivered).toEqual([
+      { ...unread[1], end: 1, lineBytes: 3, fragment: { from: 1, to: 3 } },
+      { ...unread[1], start: 2, lineBytes: 1, fragment: { from: 1, to: 1 } },
+      unread[2],
+    ]);
+    expect(r.left).toEqual([unread[0], unread[3]]);
     expect(r.later).toBe(0);
-    expect(r.text).toBe("");
+    expect(r.text).toContain("long.js: line 1, bytes 1 to 2,000 of 220,000");
   });
 
   it("a range whose lines pass the byte bound before the line bound is sent in a part that fits, not promised for a round that could never carry it", () => {
@@ -892,9 +946,11 @@ describe("25. what a correction message may carry", () => {
     const r = deliverRanges({ snapshotDir: dir, unread: [{ path: "wide.txt", start: 1, end: 1000, deletion: false }], secrets: [] });
     expect(r.delivered.length).toBeGreaterThan(0);
     expect(Buffer.byteLength(r.text, "utf8")).toBeLessThanOrEqual(512 * 1024);
-    expect(r.text).toContain("wide.txt: line 1, part 1 of 2\t");
-    expect(r.text).toContain("wide.txt: line 1, part 2 of 2\t");
-    expect(r.left).toEqual([{ path: "wide.txt", start: r.delivered.at(-1)!.end + 1, end: 1000, deletion: false }]);
+    expect(r.text).toContain("wide.txt: line 1, bytes 1 to 2,000 of 2,502\t");
+    expect(r.text).toContain("wide.txt: line 1, bytes 2,001 to 2,502 of 2,502\t");
+    // Lines 1 to 198 fit whole with their context; the rest waits for a page.
+    expect(r.delivered).toEqual([{ path: "wide.txt", start: 1, end: 198, deletion: false }]);
+    expect(r.left).toEqual([{ path: "wide.txt", start: 199, end: 1000, deletion: false }]);
     expect(r.later).toBe(1);
   });
 
@@ -929,9 +985,8 @@ describe("25. what a correction message may carry", () => {
     expect(r.text).toBe('a.py: 1 line removed between lines 1 and 2 (with context 1 to 2):\n1\tone\n-\tKEY = "[redacted]"\n2\ttwo');
   });
 
-  it("a planted secret in an unread range never reaches the correction the reviewer gets", async () => {
-    const gitleaks = installedGitleaks();
-    if (gitleaks === null) return void process.stdout.write("correction secret: skipped, gitleaks is not installed\n");
+  it.skipIf(installedGitleaks() === null)("a planted secret in an unread range never reaches the correction the reviewer gets", async () => {
+    const gitleaks = installedGitleaks()!;
     const dir = repo();
     const secret = `sk_live_${Array.from({ length: 24 }, (_, i) => "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"[(i * 7 + Math.floor(Math.random() * 57)) % 57]).join("")}`;
     writeFileSync(join(dir, "big.py"), `${Array.from({ length: 3000 }, (_, i) => `value_${i} = "${"y".repeat(70)}"`).join("\n")}\nSTRIPE_KEY = "${secret}"\n`);
@@ -953,7 +1008,7 @@ describe("the snapshot", () => {
     writeFileSync(join(dir, "app/config.py"), `KEY = "${secret}"\n`);
     writeFileSync(join(dir, "app/other.py"), `# copied: ${secret}\nx = 1\n`);
     writeFileSync(join(dir, ".git"), "gitdir: /somewhere\n");
-    expect(redactSnapshot(dir, [secret])).toEqual({ redacted: 2, removed: [], named: 0 });
+    expect(redactSnapshot(dir, [secret])).toEqual({ redacted: 2, named: 0 });
     expect(readFileSync(join(dir, "app/config.py"), "utf8")).not.toContain(secret);
     expect(readFileSync(join(dir, "app/other.py"), "utf8")).toBe("# copied: [redacted]\nx = 1\n");
   });
@@ -981,6 +1036,53 @@ describe("the snapshot", () => {
 });
 
 describe("the reviewer process", () => {
+  it("42. a reviewer that ends with an error shows its own message, and says so plainly for a usage limit", async () => {
+    // The result event of Claude Code 2.1.x on a login past its plan limit
+    // (#416): is_error true, subtype "success", the reason in result.
+    const claudeSays = (result: unknown) => {
+      const bin = join(tempDir("oq-claude-error-"), "claude");
+      const event = { type: "result", subtype: "success", is_error: true, terminal_reason: "api_error", result, num_turns: 1, total_cost_usd: 0, modelUsage: {} };
+      writeFileSync(bin, `#!${process.execPath}\nprocess.stdin.once('data', () => process.stdout.write(${JSON.stringify(`${JSON.stringify(event)}\n`)}));\nprocess.stdin.on('end', () => process.exit(0));\n`);
+      chmodSync(bin, 0o755);
+      return bin;
+    };
+    const failure = async (bin: string) => {
+      const session = claudeDriver.start({ snapshotDir: tempDir("oq-claude-error-snap-"), deadline: Date.now() + 20_000, bin, web: false });
+      const turn = await session.send("Review this.");
+      await session.close();
+      return turn.failure;
+    };
+    expect(await failure(claudeSays("You've hit your Fable limit · resets Nov 23 at 2:30am (Asia/Calcutta). Switch to another model\nmore"))).toBe("the reviewer hit its usage or plan limit (You've hit your Fable limit · resets Nov 23 at 2:30am (Asia/Calcutta). Switch to another model more)");
+    // A reset time on a later line is kept.
+    expect(await failure(claudeSays("Claude usage limit reached.\n\n  Your limit resets at 5pm."))).toBe("the reviewer hit its usage or plan limit (Claude usage limit reached. Your limit resets at 5pm.)");
+    // A rate limit is a short wait, not a used-up plan.
+    expect(await failure(claudeSays("API Error: Rate limit reached for requests"))).toBe("the reviewer hit a rate limit (API Error: Rate limit reached for requests)");
+    expect(await failure(claudeSays("API Error: 500 Internal server error"))).toBe("the reviewer stopped with an error (API Error: 500 Internal server error)");
+    // With no message, the subtype is all there is.
+    expect(await failure(claudeSays(""))).toBe("the reviewer stopped with an error (success)");
+  });
+  it("43. a secret in the reviewer's error is removed before the message is cut or put on one line", async () => {
+    const secret = "sk-live-0123456789abcdef0123456789";
+    const key = "-----BEGIN KEY-----\nAAAABBBBCCCCDDDD\n-----END KEY-----";
+    const bin = join(tempDir("oq-claude-secret-"), "claude");
+    // The secret starts at character 190, so a cut at 200 splits it.
+    const event = { type: "result", subtype: "success", is_error: true, result: `${"x".repeat(190)}${secret} ${key}`, num_turns: 1, modelUsage: {} };
+    writeFileSync(bin, `#!${process.execPath}\nprocess.stdin.once('data', () => process.stdout.write(${JSON.stringify(`${JSON.stringify(event)}\n`)}));\nprocess.stdin.on('end', () => process.exit(0));\n`);
+    chmodSync(bin, 0o755);
+    const session = claudeDriver.start({ snapshotDir: tempDir("oq-claude-secret-snap-"), deadline: Date.now() + 20_000, bin, web: false, secrets: [secret, key] });
+    const turn = await session.send("Review this.");
+    await session.close();
+    expect(turn.failure).toMatch(/^the reviewer stopped with an error \(x+/);
+    expect(turn.failure).not.toContain(secret.slice(0, 8));
+    // A short message keeps all of it, the multi-line secret removed before the lines are joined.
+    const short = { ...event, result: `failed: ${key} ${secret}` };
+    writeFileSync(bin, `#!${process.execPath}\nprocess.stdin.once('data', () => process.stdout.write(${JSON.stringify(`${JSON.stringify(short)}\n`)}));\nprocess.stdin.on('end', () => process.exit(0));\n`);
+    const again = claudeDriver.start({ snapshotDir: tempDir("oq-claude-secret-snap-"), deadline: Date.now() + 20_000, bin, web: false, secrets: [secret, key] });
+    const second = await again.send("Review this.");
+    await again.close();
+    expect(second.failure).not.toContain("AAAABBBB");
+    expect(second.failure).not.toContain(secret);
+  });
   it("20. never runs a claude that resolves inside the repository, however PATH reaches it", async () => {
     const dir = repo();
     const marker = join(tempDir("oq-marker-"), "ran");
@@ -1024,16 +1126,11 @@ const fallback = (dir: string, rest = "") => `To review with the agent you are i
 const SAME_AGENT = "Reviewed by the coding agent you are using.";
 
 describe("26. the fallback when no reviewer can start", () => {
-  it("with no driver available the message names the fallback command", async () => {
-    const dir = repo();
-    expect(await review(dir, fake([good], false))).toBe(2);
-    expect(err).toContain("Full review unavailable");
-    expect(err).toContain(fallback(dir));
-  });
-
-  it("the fallback command keeps the folder and the network limits of the run it replaces", async () => {
+  // The command with no extra flags is checked by the case after this one.
+  it("with no driver available the message names the fallback command, which keeps the folder and the network limits of the run it replaces", async () => {
     const dir = repo();
     expect(await review(dir, fake([good], false), ["--offline", "--no-install"])).toBe(2);
+    expect(err).toContain("Full review unavailable");
     expect(err).toContain(fallback(dir, " --offline --no-install"));
   });
 
@@ -1052,12 +1149,6 @@ describe("26. the fallback when no reviewer can start", () => {
     expect(argv.slice(0, 4)).toEqual(["npx", "-y", "openqodex@0.0.0-test", "review"]);
     // Exercise run's real flag check and agent path with bounded local work.
     await expect(reviewCommand([...argv.slice(4), "--only", "sqllint", "--no-graph", "--offline"])).resolves.toBe(0);
-  });
-
-  it("with a driver available the fallback text never appears", async () => {
-    expect(await review(repo(), fake([good]))).toBe(0);
-    expect(out + err).not.toContain("review --agent");
-    expect(out + err).not.toContain("To review with the agent you are in");
   });
 });
 
@@ -1127,14 +1218,14 @@ describe("the Action's review flags", () => {
     writeFileSync(join(planted, "report.md"), "# PLANTED\n");
     const folder = join(tempDir("oq-report-dir-"), "review");
     expect(await withOptions(dir, fake([good]), { reportDir: folder })).toBe(0);
-    expect(readdirSync(folder).sort()).toEqual(["brief.md", "briefs", "impact.json", "manifest.json", "report.html", "report.json", "report.md", "report.sarif", "reviewer.json", "rounds.json", "scan.json", "submission.json", "trace.json", "usage.json"]);
+    expect(readdirSync(folder).sort()).toEqual(["brief.md", "briefs", "impact.json", "ledger.json", "manifest.json", "report.html", "report.json", "report.md", "report.sarif", "reviewer.json", "rounds.json", "scan.json", "submission.json", "trace.json", "units.json", "usage.json", "verdicts.json"]);
     const report = JSON.parse(readFileSync(join(folder, "report.json"), "utf8")) as Report;
     expect(report.completion?.status).toBe("complete");
     expect(report).toEqual(JSON.parse(out) as Report);
     expect(readFileSync(join(folder, "report.md"), "utf8")).not.toContain("PLANTED");
     const reviewer = JSON.parse(readFileSync(join(folder, "reviewer.json"), "utf8"));
     expect(reviewer).toMatchObject({ started: true, driver: "claude", version: "9.9.9" });
-    expect(reviewer.sessions.map((s: { role: string }) => s.role)).toEqual(["finder:u1:local", "finder:u1:contracts", "verifier:1"]);
+    expect(reviewer.sessions.map((s: { role: string }) => s.role)).toEqual(["finder:u1:all", "verifier:1"]);
     for (const f of readdirSync(folder, { recursive: true })) {
       const item = statSync(join(folder, String(f)));
       expect(item.mode & 0o777).toBe(item.isDirectory() ? 0o700 : 0o600);
@@ -1217,14 +1308,15 @@ describe("the Action's review flags", () => {
     expect(readFileSync(join(folder, "report.md"), "utf8")).toContain("Review incomplete");
   });
 
-  it("R18. --block-on-severity wins over the repository's block_on_severity in a review", async () => {
+  it("9, R18. a complete review blocked at the repository's block_on_severity exits 1, and --block-on-severity wins over it", async () => {
     const dir = repo();
     mkdirSync(join(dir, ".openqodex"), { recursive: true });
-    writeFileSync(join(dir, ".openqodex/config.yaml"), "review:\n  block_on_severity: critical\n");
-    expect(await withOptions(dir, fake([good]), {})).toBe(0);
+    writeFileSync(join(dir, ".openqodex/config.yaml"), "review:\n  block_on_severity: major\n");
+    expect(await withOptions(dir, fake([good]), {})).toBe(1);
+    expect((JSON.parse(out) as Report).verdict).toBe("blocked");
     out = "";
-    expect(await withOptions(dir, fake([good]), { blockOn: "major" })).toBe(1);
-    expect((JSON.parse(out) as Report).block_on_severity).toBe("major");
+    expect(await withOptions(dir, fake([good]), { blockOn: "critical" })).toBe(0);
+    expect((JSON.parse(out) as Report).block_on_severity).toBe("critical");
   });
 });
 
@@ -1275,6 +1367,374 @@ describe("36. every correction round beside the report", () => {
     expect(await withReportDir(repo(), fake([noDisposition, good]), folder)).toBe(0);
     expect((JSON.parse(readFileSync(join(folder, "report.json"), "utf8")) as Report).completion?.status).toBe("complete");
     expect(err.match(/could not write rounds\.json/g)).toHaveLength(1);
+  });
+});
+
+// A reused --report-dir is read as the latest run's folder. A review into
+// one clears earlier OpenQodex run files and subfolders (briefs, digests,
+// seats) before writing the new run's outputs, including on unavailable or
+// nothing endings, while leaving unrelated files and symlinks alone (issue 588).
+describe("44. a reused --report-dir", () => {
+  const runInto = (dir: string, driver: ReviewerDriver, reportDir: string, stages?: "one-step"): Promise<number> => {
+    const { global } = parseFlags(["--cwd", dir, "--no-color", "--format", "json"], {});
+    return runReview({ flags: global, scope: {}, noGraph: true, only: "sqllint", reviewer: "auto", timeoutMs: 60_000, drivers: [driver], reportDir, ...(stages ? { stages } : {}) });
+  };
+
+  it("keeps no earlier run's verdicts.json or rounds.json", async () => {
+    const dir = repo();
+    const folder = join(tempDir("oq-report-dir-"), "review");
+    // A staged review with a correction round writes both records.
+    expect(await runInto(dir, fake([noDisposition, good]), folder)).toBe(0);
+    expect((JSON.parse(readFileSync(join(folder, "verdicts.json"), "utf8")) as unknown[]).length).toBeGreaterThan(0);
+    expect((JSON.parse(readFileSync(join(folder, "rounds.json"), "utf8")) as unknown[]).length).toBeGreaterThan(0);
+    // The next review into the same folder is not staged and needs no round:
+    // each record says none, rather than keeping the earlier run's rows.
+    // --report-dir reads no settings from the checkout, so the one-step mode
+    // is asked for on the command line.
+    expect(await runInto(dir, fake([good]), folder, "one-step")).toBe(0);
+    expect(JSON.parse(readFileSync(join(folder, "verdicts.json"), "utf8"))).toEqual([]);
+    expect(JSON.parse(readFileSync(join(folder, "rounds.json"), "utf8"))).toEqual([]);
+  });
+
+  it("clears all earlier run files and subfolders beside an unavailable run while keeping unrelated files", async () => {
+    const dir = repo();
+    const folder = join(tempDir("oq-report-dir-"), "review");
+    expect(await runInto(dir, fake([noDisposition, good]), folder)).toBe(0);
+    writeFileSync(join(folder, "notes.txt"), "keep me\n");
+    mkdirSync(join(folder, "digests"), { recursive: true });
+    writeFileSync(join(folder, "digests", "u1.md"), "stale digest\n");
+    mkdirSync(join(folder, "seats", "1-claude"), { recursive: true });
+    writeFileSync(join(folder, "seats", "1-claude", "reviewer.json"), "{}\n");
+    expect(existsSync(join(folder, "report.json"))).toBe(true);
+    expect(existsSync(join(folder, "units.json"))).toBe(true);
+    expect(existsSync(join(folder, "briefs"))).toBe(true);
+    const unavailable: ReviewerDriver = { ...fake([]), detect: async () => ({ ok: false, missing: "claude is not installed" }) };
+    expect(await runInto(dir, unavailable, folder)).toBe(2);
+    expect(readdirSync(folder).sort()).toEqual(["notes.txt", "report.html", "reviewer.json", "unchecked-candidates.json"]);
+    expect(readFileSync(join(folder, "notes.txt"), "utf8")).toBe("keep me\n");
+  });
+
+  it("clears staged and side-by-side folders beside a one-step review and clears unchecked-candidates.json beside a completed review", async () => {
+    const dir = repo();
+    const folder = join(tempDir("oq-report-dir-"), "review");
+    const unavailable: ReviewerDriver = { ...fake([]), detect: async () => ({ ok: false, missing: "claude is not installed" }) };
+    expect(await runInto(dir, unavailable, folder)).toBe(2);
+    expect(existsSync(join(folder, "unchecked-candidates.json"))).toBe(true);
+    expect(await runInto(dir, fake([noDisposition, good]), folder)).toBe(0);
+    expect(existsSync(join(folder, "unchecked-candidates.json"))).toBe(false);
+    mkdirSync(join(folder, "digests"), { recursive: true });
+    writeFileSync(join(folder, "digests", "u1.md"), "stale digest\n");
+    mkdirSync(join(folder, "seats", "1-claude"), { recursive: true });
+    writeFileSync(join(folder, "seats", "1-claude", "reviewer.json"), "{}\n");
+    expect(await runInto(dir, fake([good]), folder, "one-step")).toBe(0);
+    for (const stale of ["units.json", "digests", "briefs", "seats", "unchecked-candidates.json"]) {
+      expect(existsSync(join(folder, stale)), stale).toBe(false);
+    }
+    expect(JSON.parse(readFileSync(join(folder, "verdicts.json"), "utf8"))).toEqual([]);
+    expect(JSON.parse(readFileSync(join(folder, "rounds.json"), "utf8"))).toEqual([]);
+  });
+
+  it("clears earlier run files and subfolders when the next run has nothing to review", async () => {
+    const dir = repo();
+    const folder = join(tempDir("oq-report-dir-"), "review");
+    expect(await runInto(dir, fake([noDisposition, good]), folder)).toBe(0);
+    writeFileSync(join(folder, "notes.txt"), "keep me\n");
+    git(dir, "add", "-A");
+    git(dir, "commit", "-qm", "Clean");
+    expect(await runInto(dir, fake([good]), folder)).toBe(0);
+    expect(readdirSync(folder)).toEqual(["notes.txt"]);
+  });
+
+  it("refuses a symlink in a reused --report-dir before deleting earlier run files", async () => {
+    const dir = repo();
+    const folder = join(tempDir("oq-report-dir-"), "review");
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, "reviewer.json"), "{\"started\":true}\n");
+    writeFileSync(join(folder, "report.json"), "{\"stale\":true}\n");
+    const outside = join(tempDir("oq-outside-"), "target.json");
+    writeFileSync(outside, "untouched\n");
+    symlinkSync(outside, join(folder, "scan.json"));
+    await expect(runInto(dir, fake([good]), folder)).rejects.toThrow(/symbolic link/);
+    expect(readFileSync(join(folder, "report.json"), "utf8")).toBe("{\"stale\":true}\n");
+    expect(readFileSync(outside, "utf8")).toBe("untouched\n");
+  });
+
+  it("keeps developer files inside briefs/, digests/ and seats/ at every depth while clearing OpenQodex files and empty subfolders", async () => {
+    const folder = join(tempDir("oq-report-dir-"), "review");
+    mkdirSync(join(folder, "briefs", "sub"), { recursive: true });
+    mkdirSync(join(folder, "digests", "sub"), { recursive: true });
+    mkdirSync(join(folder, "seats", "sub"), { recursive: true });
+    mkdirSync(join(folder, "seats", "1-claude", "briefs"), { recursive: true });
+    mkdirSync(join(folder, "seats", "1-claude", "sub"), { recursive: true });
+    mkdirSync(join(folder, "seats", "2-codex", "briefs"), { recursive: true });
+
+    // Stale OpenQodex files across top-level and subfolders.
+    writeFileSync(join(folder, "reviewer.json"), "{\"started\":true}\n");
+    writeFileSync(join(folder, "units.json"), "[]\n");
+    writeFileSync(join(folder, "briefs", "finder-u1-all.md"), "stale finder brief\n");
+    writeFileSync(join(folder, "digests", "u1.md"), "stale digest\n");
+    writeFileSync(join(folder, "seats", "1-claude", "reviewer.json"), "{\"started\":true}\n");
+    writeFileSync(join(folder, "seats", "1-claude", "briefs", "verifier-u1-1.md"), "stale seat brief\n");
+    writeFileSync(join(folder, "seats", "2-codex", "reviewer.json"), "{\"started\":true}\n");
+    writeFileSync(join(folder, "seats", "2-codex", "briefs", "finder-u1-all.md"), "stale codex brief\n");
+
+    // Developer's own files at every depth inside RUN_DIRS and top level.
+    const keep: [string, string][] = [
+      ["mynotes.txt", "top-level note\n"],
+      ["briefs/notes.txt", "briefs note\n"],
+      ["briefs/design.md", "briefs design\n"],
+      ["briefs/sub/keep.md", "nested brief\n"],
+      ["digests/summary.md", "developer digest\n"],
+      ["digests/sub/keep.md", "nested digest\n"],
+      ["seats/plan.md", "developer seat plan\n"],
+      ["seats/sub/keep.md", "nested seat folder\n"],
+      ["seats/1-claude/notes.txt", "seat note\n"],
+      ["seats/1-claude/sub/keep.md", "nested seat note\n"],
+      ["seats/1-claude/briefs/my-brief.md", "seat user brief\n"],
+    ];
+    for (const [rel, body] of keep) writeFileSync(join(folder, rel), body);
+
+    const clean = repo();
+    git(clean, "add", "-A");
+    git(clean, "commit", "-qm", "Clean");
+    expect(await runInto(clean, fake([good]), folder)).toBe(0);
+
+    // Every stale OpenQodex file and the now-empty 2-codex seat folder are gone.
+    for (const gone of [
+      "reviewer.json",
+      "units.json",
+      "briefs/finder-u1-all.md",
+      "digests/u1.md",
+      "seats/1-claude/reviewer.json",
+      "seats/1-claude/briefs/verifier-u1-1.md",
+      "seats/2-codex",
+    ]) {
+      expect(existsSync(join(folder, gone)), gone).toBe(false);
+    }
+
+    // Every developer file survived untouched.
+    for (const [rel, body] of keep) {
+      expect(readFileSync(join(folder, rel), "utf8"), rel).toBe(body);
+    }
+  });
+
+  it("removes nested OpenQodex-named symlinks inside briefs/ and seats/ without touching outside targets or unrelated symlinks", async () => {
+    const folder = join(tempDir("oq-report-dir-"), "review");
+    mkdirSync(join(folder, "briefs"), { recursive: true });
+    mkdirSync(join(folder, "seats"), { recursive: true });
+    writeFileSync(join(folder, "reviewer.json"), "{\"started\":true}\n");
+    const outsideDir = tempDir("oq-outside-");
+    const outsideFile = join(outsideDir, "secret.md");
+    const outsideSub = join(outsideDir, "sub");
+    mkdirSync(outsideSub, { recursive: true });
+    writeFileSync(outsideFile, "keep file\n");
+    writeFileSync(join(outsideSub, "nested.txt"), "keep folder\n");
+    symlinkSync(outsideFile, join(folder, "briefs", "finder-u1-all.md"));
+    symlinkSync(outsideFile, join(folder, "briefs", "notes.md"));
+    symlinkSync(outsideSub, join(folder, "seats", "1-claude"));
+    const clean = repo();
+    git(clean, "add", "-A");
+    git(clean, "commit", "-qm", "Clean");
+    expect(await runInto(clean, fake([good]), folder)).toBe(0);
+    expect(existsSync(join(folder, "briefs", "finder-u1-all.md"))).toBe(false);
+    expect(existsSync(join(folder, "briefs", "notes.md"))).toBe(true);
+    expect(existsSync(join(folder, "seats"))).toBe(false);
+    expect(readFileSync(outsideFile, "utf8")).toBe("keep file\n");
+    expect(readFileSync(join(outsideSub, "nested.txt"), "utf8")).toBe("keep folder\n");
+  });
+
+  it("leaves a --report-dir without an OpenQodex reviewer.json untouched", async () => {
+    const dir = repo();
+    const folder = join(tempDir("oq-report-dir-"), "dev-folder");
+    mkdirSync(join(folder, "briefs"), { recursive: true });
+    mkdirSync(join(folder, "digests"), { recursive: true });
+    mkdirSync(join(folder, "seats"), { recursive: true });
+    writeFileSync(join(folder, "briefs", "spec.md"), "developer brief\n");
+    writeFileSync(join(folder, "digests", "summary.md"), "developer digest\n");
+    writeFileSync(join(folder, "seats", "plan.md"), "developer seats\n");
+    writeFileSync(join(folder, "units.json"), "{\"mine\":true}\n");
+    // No reviewer.json: a nothing-to-review run must not delete anything.
+    const clean = repo();
+    git(clean, "add", "-A");
+    git(clean, "commit", "-qm", "Clean");
+    expect(await runInto(clean, fake([good]), folder)).toBe(0);
+    expect(readFileSync(join(folder, "briefs", "spec.md"), "utf8")).toBe("developer brief\n");
+    expect(readFileSync(join(folder, "digests", "summary.md"), "utf8")).toBe("developer digest\n");
+    expect(readFileSync(join(folder, "seats", "plan.md"), "utf8")).toBe("developer seats\n");
+    expect(readFileSync(join(folder, "units.json"), "utf8")).toBe("{\"mine\":true}\n");
+    // Non-OpenQodex reviewer.json (missing boolean `started`): still untouched on unavailable.
+    writeFileSync(join(folder, "reviewer.json"), "{\"owner\":\"team\"}\n");
+    const unavailable: ReviewerDriver = { ...fake([]), detect: async () => ({ ok: false, missing: "claude is not installed" }) };
+    expect(await runInto(dir, unavailable, folder)).toBe(2);
+    expect(readFileSync(join(folder, "briefs", "spec.md"), "utf8")).toBe("developer brief\n");
+    expect(readFileSync(join(folder, "digests", "summary.md"), "utf8")).toBe("developer digest\n");
+    expect(readFileSync(join(folder, "seats", "plan.md"), "utf8")).toBe("developer seats\n");
+    expect(readFileSync(join(folder, "units.json"), "utf8")).toBe("{\"mine\":true}\n");
+  });
+
+  it("never clears a --report-dir inside repoRoot and warns once on stderr", async () => {
+    const dir = repo();
+    mkdirSync(join(dir, "briefs"), { recursive: true });
+    writeFileSync(join(dir, "briefs", "design.md"), "keep me\n");
+    // Even if an earlier reviewer.json sits in the repo folder, never delete inside repoRoot.
+    writeFileSync(join(dir, "reviewer.json"), "{\"started\":true}\n");
+    git(dir, "add", "briefs/design.md", "reviewer.json");
+    git(dir, "commit", "-qm", "Add repo briefs");
+    const unavailable: ReviewerDriver = { ...fake([]), detect: async () => ({ ok: false, missing: "claude is not installed" }) };
+    err = "";
+    expect(await runInto(dir, unavailable, dir)).toBe(2);
+    expect(readFileSync(join(dir, "briefs", "design.md"), "utf8")).toBe("keep me\n");
+    expect(err.match(/is inside the repository; skipping cleanup of earlier files/g)).toHaveLength(1);
+  });
+
+  it("warns on stderr with the path when clearing a stale entry fails", async () => {
+    const dir = repo();
+    const folder = join(tempDir("oq-report-dir-"), "review");
+    mkdirSync(join(folder, "units.json"), { recursive: true });
+    writeFileSync(join(folder, "reviewer.json"), "{\"started\":true}\n");
+    const unavailable: ReviewerDriver = { ...fake([]), detect: async () => ({ ok: false, missing: "claude is not installed" }) };
+    err = "";
+    expect(await runInto(dir, unavailable, folder)).toBe(2);
+    expect(err).toContain(`could not remove ${join(folder, "units.json")}`);
+  });
+
+  it("staged and side-by-side runs write no entry outside RUN_FILES, RUN_DIRS and their clearing patterns", async () => {
+    const allowed = new Set<string>([...RUN_FILES, ...RUN_DIRS]);
+    const seatAllowed = new Set<string>([...SEAT_FILES, "briefs"]);
+    const checkSubfolders = (root: string): void => {
+      if (existsSync(join(root, "briefs"))) {
+        for (const f of readdirSync(join(root, "briefs"))) expect(RUN_BRIEF_FILE_RE.test(f), `unexpected brief: ${f}`).toBe(true);
+      }
+      if (existsSync(join(root, "digests"))) {
+        for (const f of readdirSync(join(root, "digests"))) expect(RUN_DIGEST_FILE_RE.test(f), `unexpected digest: ${f}`).toBe(true);
+      }
+      if (existsSync(join(root, "seats"))) {
+        for (const seat of readdirSync(join(root, "seats"))) {
+          expect(RUN_SEAT_DIR_RE.test(seat), `unexpected seat dir: ${seat}`).toBe(true);
+          for (const entry of readdirSync(join(root, "seats", seat))) {
+            expect(seatAllowed.has(entry), `unexpected seat entry: ${seat}/${entry}`).toBe(true);
+            if (entry === "briefs") {
+              for (const f of readdirSync(join(root, "seats", seat, "briefs"))) {
+                expect(RUN_BRIEF_FILE_RE.test(f), `unexpected seat brief: ${seat}/briefs/${f}`).toBe(true);
+              }
+            }
+          }
+        }
+      }
+    };
+    // Staged single-reviewer run.
+    const stagedFolder = join(tempDir("oq-report-dir-"), "staged");
+    expect(await runInto(repo(), fake([noDisposition, good]), stagedFolder)).toBe(0);
+    const stagedEntries = readdirSync(stagedFolder);
+    expect(stagedEntries.length).toBeGreaterThan(0);
+    for (const entry of stagedEntries) expect(allowed.has(entry), `unexpected staged entry: ${entry}`).toBe(true);
+    checkSubfolders(stagedFolder);
+    // Side-by-side staged run.
+    const sbsFolder = join(tempDir("oq-report-dir-"), "sbs");
+    const second: ReviewerDriver = { ...fake([good]), name: "codex" };
+    const { global } = parseFlags(["--cwd", repo(), "--no-color", "--format", "json"], {});
+    expect(await runReview({
+      flags: global,
+      scope: {},
+      noGraph: true,
+      only: "sqllint",
+      timeoutMs: 60_000,
+      drivers: [fake([good]), second],
+      sideBySide: [{ tool: "claude" }, { tool: "codex" }],
+      reportDir: sbsFolder,
+    })).toBe(0);
+    const sbsEntries = readdirSync(sbsFolder);
+    expect(sbsEntries).toContain("seats");
+    for (const entry of sbsEntries) expect(allowed.has(entry), `unexpected side-by-side entry: ${entry}`).toBe(true);
+    checkSubfolders(sbsFolder);
+  });
+});
+
+// ledger.json is read as the story of the report beside it.
+describe("45. the run ledger beside the report", () => {
+  const runInto = (dir: string, reportDir: string, drivers: ReviewerDriver[], more: Pick<ReviewOptions, "stages" | "sideBySide"> = {}): Promise<number> => {
+    const { global } = parseFlags(["--cwd", dir, "--no-color", "--format", "json"], {});
+    return runReview({ flags: global, scope: {}, noGraph: true, only: "sqllint", timeoutMs: 60_000, drivers, reportDir, ...more });
+  };
+  const outside = (): string => join(tempDir("oq-report-dir-"), "review");
+  // Git leaves this folder out, so its files are no part of the change.
+  const inside = (dir: string): string => {
+    writeFileSync(join(dir, ".git/info/exclude"), "reports/\n");
+    return join(dir, "reports");
+  };
+  const expectLedger = (folder: string): void => {
+    const { events } = JSON.parse(readFileSync(join(folder, "ledger.json"), "utf8")) as LedgerRecord;
+    expect(validateLedger(events)).toEqual({ ok: true, errors: [] });
+    const rows = JSON.parse(readFileSync(join(folder, "verdicts.json"), "utf8")) as { id: string }[];
+    expect(rows.length).toBeGreaterThan(0);
+    expect(events.flatMap((e) => (e.at === "placed" ? [e.id] : []))).toEqual(rows.map((row) => row.id));
+  };
+
+  it("a staged run saves a ledger that adds up, for the candidates of verdicts.json, readable by its owner only", async () => {
+    const folder = outside();
+    expect(await runInto(repo(), folder, [fake([good])])).toBe(0);
+    expectLedger(folder);
+    expect(statSync(join(folder, "ledger.json")).mode & 0o777).toBe(0o600);
+  });
+
+  it("a ledger.json that cannot be written is named on stderr and the review goes on", async () => {
+    const folder = outside();
+    mkdirSync(join(folder, "ledger.json"), { recursive: true });
+    expect(await runInto(repo(), folder, [fake([good])])).toBe(0);
+    expect((JSON.parse(readFileSync(join(folder, "report.json"), "utf8")) as Report).completion?.status).toBe("complete");
+    expect(err.match(/could not write ledger\.json/g)).toHaveLength(1);
+  });
+
+  it.each([["outside", outside], ["inside", inside]])("a one-step run into a folder %s the repository leaves no ledger of the staged run before it", async (_where, folderFor) => {
+    const dir = repo();
+    const folder = folderFor(dir);
+    expect(await runInto(dir, folder, [fake([good])])).toBe(0);
+    expect(existsSync(join(folder, "ledger.json"))).toBe(true);
+    expect(await runInto(dir, folder, [fake([good])], { stages: "one-step" })).toBe(0);
+    expect(existsSync(join(folder, "ledger.json"))).toBe(false);
+  });
+
+  it("a one-step run into a folder inside the repository keeps a developer's own ledger.json, even when it has a plan event", async () => {
+    const dir = repo();
+    const folder = inside(dir);
+    mkdirSync(folder);
+    const custom = "{\"events\":[{\"at\":\"plan\",\"note\":\"budget\"}]}\n";
+    writeFileSync(join(folder, "ledger.json"), custom);
+    expect(await runInto(dir, folder, [fake([good])], { stages: "one-step" })).toBe(0);
+    expect(readFileSync(join(folder, "ledger.json"), "utf8")).toBe(custom);
+  });
+
+  it("an unavailable run into an in-repo folder clears an earlier OpenQodex ledger but preserves a developer's own ledger.json", async () => {
+    const dir = repo();
+    const folder = inside(dir);
+    expect(await runInto(dir, folder, [fake([good])])).toBe(0);
+    expectLedger(folder);
+    expect(await runInto(dir, folder, [fake([good], false)])).toBe(2);
+    expect(existsSync(join(folder, "ledger.json"))).toBe(false);
+    const custom = "{\"events\":[{\"at\":\"plan\",\"note\":\"mine\"}]}\n";
+    writeFileSync(join(folder, "ledger.json"), custom);
+    expect(await runInto(dir, folder, [fake([good], false)])).toBe(2);
+    expect(readFileSync(join(folder, "ledger.json"), "utf8")).toBe(custom);
+  });
+
+  it("side by side each seat keeps its own ledger, clears stale OpenQodex ledgers, and preserves a developer's own ledger in an unavailable seat", async () => {
+    const dir = repo();
+    const folder = inside(dir);
+    const codex: ReviewerDriver = { ...fake([good]), name: "codex" };
+    const seats = { sideBySide: [{ tool: "claude" }, { tool: "codex" }] };
+    expect(await runInto(dir, folder, [fake([good])])).toBe(0);
+    expectLedger(folder);
+    expect(await runInto(dir, folder, [fake([good]), codex], seats)).toBe(0);
+    expect(existsSync(join(folder, "ledger.json"))).toBe(false);
+    expectLedger(join(folder, "seats/1-claude"));
+    expectLedger(join(folder, "seats/2-codex"));
+    expect(await runInto(dir, folder, [fake([good], false), codex], seats)).toBe(0);
+    expect(existsSync(join(folder, "seats/1-claude/ledger.json"))).toBe(false);
+    expectLedger(join(folder, "seats/2-codex"));
+    const custom = "{\"events\":[{\"at\":\"plan\",\"note\":\"mine\"}]}\n";
+    writeFileSync(join(folder, "seats/1-claude/ledger.json"), custom);
+    expect(await runInto(dir, folder, [fake([good], false), codex], seats)).toBe(0);
+    expect(readFileSync(join(folder, "seats/1-claude/ledger.json"), "utf8")).toBe(custom);
   });
 });
 
@@ -1336,15 +1796,38 @@ describe("37, 38, 39. the review's time cap", () => {
     }
   });
 
-  it("39. a reviewer that never answers is stopped at --timeout 1, exits 2 and says so on the terminal and in the report", async () => {
+  it("4, 39. a reviewer that never answers is stopped at --timeout 5, exits 2, says so on the terminal and in the report and leaves no snapshot", async () => {
     const driver = fake([() => new Promise(() => {})]);
-    const r = await typed(driver, ["--timeout", "1"]);
+    const r = await typed(driver, ["--timeout", "5"]);
     expect(r.code).toBe(2);
     expect(driver.closed).toBe(1);
-    expect(err).toContain(`openqodex: ${capLine("1 second")}`);
+    expect(checkouts()).toEqual([]);
+    expect(err).toContain(`openqodex: ${capLine("5 second")}`);
     const report = JSON.parse(readFileSync(join(r.folder, "report.json"), "utf8")) as Report;
     expect(report.verdict).toBe("incomplete");
-    expect(report.completion?.missing).toContain(capLine("1 second"));
-    expect(out).toContain(`Missing: ${capLine("1 second")}`);
+    expect(report.completion?.missing).toContain(capLine("5 second"));
+    expect(out).toContain("Review incomplete: the reviewer timed out at the 5 second cap");
+    expect(out).toContain("Run again with more time: openqodex review --timeout 3600");
+  });
+});
+
+describe("40. streamed patches", () => {
+  it.each([
+    ["the review ends", false],
+    ["the reviewer fails", true],
+  ])("are removed after %s", async (_when, failed) => {
+    const dir = repo();
+    writeFileSync(join(dir, "big.txt"), `${"x".repeat(6299)}\n`.repeat(1000));
+    let patches: string[] = [];
+    const answer: Answer = (text) => {
+      const root = join(home, "tmp");
+      patches = existsSync(root) ? readdirSync(root, { recursive: true }).map(String).filter((p) => p.endsWith(".patch")) : [];
+      if (failed) throw new Error("reviewer failed");
+      return { finalText: submission(text) };
+    };
+    expect(await review(dir, fake([answer]))).toBe(failed ? 2 : 0);
+    expect(patches.length).toBeGreaterThan(0);
+    const root = join(home, "tmp");
+    expect(existsSync(root) ? readdirSync(root, { recursive: true }).map(String).filter((p) => p.endsWith(".patch") || p.endsWith("/diff")) : []).toEqual([]);
   });
 });

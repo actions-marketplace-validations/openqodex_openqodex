@@ -8,7 +8,7 @@
       41
     ],
     "ok": true,
-    "session": "finder:u1:local"
+    "session": "finder:u1:all"
   },
   {
     "tool": "Read",
@@ -19,7 +19,18 @@
       41
     ],
     "ok": true,
-    "session": "finder:u1:contracts"
+    "session": "finder:u2:all"
+  },
+  {
+    "tool": "Read",
+    "path": "app/server.py",
+    "inside": true,
+    "range": [
+      1,
+      41
+    ],
+    "ok": true,
+    "session": "finder:u3:all"
   },
   {
     "tool": "Read",
@@ -96,50 +107,6 @@
       41
     ],
     "ok": true,
-    "session": "verifier:7"
-  },
-  {
-    "tool": "Read",
-    "path": "app/server.py",
-    "inside": true,
-    "range": [
-      1,
-      41
-    ],
-    "ok": true,
-    "session": "verifier:8"
-  },
-  {
-    "tool": "Read",
-    "path": "app/server.py",
-    "inside": true,
-    "range": [
-      1,
-      41
-    ],
-    "ok": true,
-    "session": "verifier:9"
-  },
-  {
-    "tool": "Read",
-    "path": "app/server.py",
-    "inside": true,
-    "range": [
-      1,
-      41
-    ],
-    "ok": true,
-    "session": "verifier:10"
-  },
-  {
-    "tool": "Read",
-    "path": "app/server.py",
-    "inside": true,
-    "range": [
-      1,
-      41
-    ],
-    "ok": true,
-    "session": "verifier:11"
+    "session": "verifier:reconcile"
   }
 ]

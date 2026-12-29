@@ -75,7 +75,8 @@ describe("a hostile repo", () => {
       delete entry.facts.imports;
       writeFileSync(e, JSON.stringify(entry));
     }
-    const repaired = await build(root);
+    // Forced fresh: the tree is unchanged, and an unforced build would load the kept index, not the facts.
+    const repaired = await build(root, { mode: "fresh" });
     expect(repaired.status.parses).toBe(2);
     expect(callSites(repaired, symbol(repaired, "a.ts", "a"))).toEqual(["b.ts:3"]);
 
@@ -340,8 +341,10 @@ describe("removed symbols", () => {
     commitAll(root);
     writeFiles(root, { "a.ts": "export function kept() {}\n" });
     const change = await getChange({ repoRoot: root, scope: { uncommitted: true }, exclude: [] });
-    const g = await build(root, { files: change.changedPaths, maxFiles: 2, base: { sha: change.baseSha, files: change.files } });
-    expect(g.status.parses).toBe(2);
+    // The base version is read right after the changed file: a cap of one
+    // parse leaves it out.
+    const g = await build(root, { files: change.changedPaths, maxFiles: 1, base: { sha: change.baseSha, files: change.files } });
+    expect(g.status.parses).toBe(1);
     expect(g.status.status).toBe("partial");
     expect(g.status.reasons).toContain("removed symbols were not checked in 1 changed file");
   });

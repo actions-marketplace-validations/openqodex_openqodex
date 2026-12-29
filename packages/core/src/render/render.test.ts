@@ -13,11 +13,28 @@
 // 9. The blast radius line counts a symbol the change moved as removed.
 // 10. The blast radius line says nothing when the graph could not see every
 //     call (a floor), or leaves out the public names the change removed.
+// 11. The reviewer line counts a session of a staged review as a correction
+//     round, or misses the correction an assembly session made.
+// 12. The receipt omits usage/duration for a completed review, or prints null
+//     or $NaN when tokens or cost are unknown.
+// 13. A default text output prints a note or an older issue in full, so what
+//     blocks is lost among what does not, or leaves one out without a count.
+// 14. A count line says "1 style notes", or stands there about nothing.
+// 15. A possible issue stands before a finding or after the notes, is folded
+//     away, or comes without the question that is still open about it.
+// 16. report.json or report.html loses part of a note or an older issue, or
+//     SARIF lists an older issue as a result of this change.
+// 17. A number names one item in report.html and another in the findings
+//     command, or an older issue has no number there.
+// 18. An older issue changes the verdict line, or a report without any says
+//     something about them.
+// 19. An output names only one place of a mistake that repeats, so the
+//     developer mends that one and leaves the rest.
 import { describe, expect, it } from "vitest";
 import { DISABLED_REASON } from "../config.js";
 import { finalizeReview, scanReport } from "../finalize.js";
 import { SECRET, finding, makeChange, makeConfig, makeManifest, makeScan, makeSubmission } from "../test-fixtures.js";
-import type { CompletionRecord, Config, ImpactSummary, Report } from "../types.js";
+import type { CompletionRecord, Config, ImpactSummary, ModelCompletionRecord, Report, ReportFinding, ReviewerSessionRecord } from "../types.js";
 import { renderHtml, renderJson, renderMarkdown, renderSarif, renderTerminal } from "./index.js";
 import { renderFindingDetails, renderReceipt, renderReview } from "./review.js";
 
@@ -150,7 +167,7 @@ describe("renderMarkdown", () => {
     expect(out).toContain("## Dropped by the agent");
     expect(out).toContain("<details><summary>Scanner details</summary>");
     expect(out.match(/Made by Qodex/g)).toHaveLength(1);
-    expect(out.trimEnd().endsWith("Made by Qodex: review on every pull request at https://qodex.ai")).toBe(true);
+    expect(out.trimEnd().endsWith("Made by Qodex: review on every pull request at https://agents.qodex.ai/login/pr-review?utm_source=openqodex&utm_medium=local-report")).toBe(true);
   });
 
   it("leaves the hosted product out of a scan report", () => {
@@ -162,7 +179,7 @@ describe("renderMarkdown", () => {
 
 describe("renderSarif", () => {
   it("8. marks an incomplete review as a failed run that names what is missing and carries the completion record", () => {
-    const completion: CompletionRecord = { version: 1, contract: "openqodex-review-2", status: "incomplete", missing: ["the reviewer timed out and was stopped"], reviewer: null, snapshot: { change_id: "x", tree: null, before: "b", after: "b" }, candidates: { total: 1, disposed: 0 }, coverage: { hunks: 1, covered: 0, unread: [], files_read: [], files_not_read: [] }, outside_reads: [], trace_complete: true };
+    const completion: CompletionRecord = { version: 1, contract: "openqodex-review-2", status: "incomplete", missing: ["the reviewer timed out and was stopped"], refused: [], reviewer: null, snapshot: { change_id: "x", tree: null, before: "b", after: "b" }, candidates: { total: 1, disposed: 0 }, coverage: { hunks: 1, covered: 0, unread: [], files_read: [], files_not_read: [] }, outside_reads: [], trace_complete: true };
     const report: Report = { ...review(), findings: [], verdict: "incomplete", completion };
     const run = JSON.parse(renderSarif(report)).runs[0];
     expect(run.tool.driver.name).toBe("openqodex");
@@ -324,7 +341,9 @@ describe("verdict scanner coverage", () => {
     r.scanners.push({ ...r.scanners[0]!, scanner: "bandit", status: "disabled", version: null, reason: DISABLED_REASON });
     for (const output of outputs(r)) expect(output).toContain("No findings from 3 of 4 scanners; 1 did not run (1 not installed)");
     r.scanners = r.scanners.filter((s) => s.status !== "not_installed");
-    for (const output of outputs(r)) expect(output).toContain("Passed: no findings");
+    expect(renderTerminal(r, { color: false })).toContain("Passed: no findings");
+    expect(renderMarkdown(r)).toContain("Passed: no findings");
+    expect(renderHtml({ report: r, display: null, version: "test" })).toContain("Clear to push.");
     r.scanners.push({ ...r.scanners[0]!, scanner: "osv-scanner", status: "disabled", version: null, reason: "offline, dependency lookups are off" });
     for (const output of outputs(r)) {
       expect(output).toContain("No findings from 3 of 4 scanners; 1 did not run (1 skipped offline)");
@@ -335,31 +354,118 @@ describe("verdict scanner coverage", () => {
     const r = review(makeSubmission({ findings: [], dropped: [] }));
     r.not_reviewed = [];
     r.scanners = r.scanners.filter((s) => s.status !== "not_installed");
-    for (const output of outputs(r)) expect(output).toContain("Passed: no findings");
+    expect(renderTerminal(r, { color: false })).toContain("Passed: no findings");
+    expect(renderMarkdown(r)).toContain("Passed: no findings");
+    expect(renderHtml({ report: r, display: null, version: "test" })).toContain("Clear to push.");
   });
 });
 
-// Failure cases: formats omit possible items, reorder sections or reuse numbers.
-it("prints possible issues after observations in every format and numbers them in receipts and details", () => {
-  const report = review();
-  report.observations = [{ ...report.findings[0]!, title: "Observation item" }];
-  report.possible = [{ ...report.findings[0]!, title: "Possible item", confidence: 0.55 }];
-  for (const output of [renderTerminal(report, { color: false }), renderMarkdown(report), renderHtml({ report, display: null }), renderReview(report, { format: "terminal", color: false }), renderReview(report, { format: "markdown" }), renderReceipt(report, { html: "report.html", md: "report.md" })]) {
-    expect(output).toContain("Possible issues");
-    expect(output.indexOf("Observation item")).toBeLessThan(output.indexOf("Possible item"));
-  }
-  expect(JSON.parse(renderJson(report)).possible).toHaveLength(1);
-  const receipt = renderReceipt(report, { html: "report.html", md: "report.md" });
-  expect(receipt).toContain("3. Critical security: Possible item");
-  const details = renderFindingDetails(report, [3]);
-  expect(details).toContain("Possible issues (1), not counted");
-  expect(details).toContain("3. Critical security: Possible item");
-  const html = renderHtml({ report, display: null });
-  expect(html).toContain('id="f3"');
-  expect(html).toContain('href="#possible"');
-  const notes = JSON.parse(renderSarif(report)).runs[0].results;
-  expect(notes.map((f: { level: string }) => f.level)).toEqual(["error", "note", "note"]);
-  expect(notes[2].properties["openqodex.tier"]).toBe("possible");
+describe("what a review prints besides its findings", () => {
+  const item = (title: string, over: Partial<ReportFinding> = {}): ReportFinding => ({ ...review().findings[0]!, title, problem: `${title} problem.`, fix: `${title} fix.`, notes: [], ...over });
+  const QUESTION = "verifier could not disprove or confirm: Does setup run first?";
+  const full = (over: Partial<Report> = {}): Report => ({
+    ...review(),
+    findings: [item("Real item")],
+    observations: [item("Style item")],
+    possible: [item("Open item", { notes: [QUESTION] })],
+    pre_existing: [item("Older item"), item("Oldest item")],
+    ...over,
+  });
+  // The outputs a developer reads by default: the receipt, the text and
+  // report.md of a completed review, and those of a report with no record.
+  const TEXTS: [string, (r: Report) => string][] = [
+    ["receipt", (r) => renderReceipt(r, { html: "report.html", md: "report.md" })],
+    ["terminal review", (r) => renderReview(r, { format: "terminal" })],
+    ["markdown review", (r) => renderReview(r, { format: "markdown" })],
+    ["terminal", (r) => renderTerminal(r, { color: false })],
+    ["markdown", renderMarkdown],
+  ];
+
+  it.each(TEXTS)("13, 15, 18. the %s shows findings, then possible issues with their question, then counts", (_name, render) => {
+    const out = render(full());
+    const order = ["Real item", "Open item", "Notes: 1 style note (details in report.json)", "Pre-existing: 2 older issues on touched lines (details in report.json)"].map((part) => out.indexOf(part));
+    expect(order[0]).toBeGreaterThan(-1);
+    expect(order).toEqual([...order].sort((a, b) => a - b));
+    expect(out).toContain("Does setup run first?");
+    for (const counted of ["Style item", "Older item", "Oldest item"]) expect(out).not.toContain(counted);
+    expect(out.split("\n")[0]).toBe(render(full({ observations: [], possible: [], pre_existing: [] })).split("\n")[0]);
+  });
+
+  it.each(TEXTS)("14. the %s counts one, several and none", (_name, render) => {
+    const lines = (notes: number, older: number) => {
+      const some = (n: number) => Array.from({ length: n }, (_, i) => item(`Item ${i + 1}`));
+      return render(full({ observations: some(notes), pre_existing: some(older) })).split("\n").filter((line) => /^(Notes|Pre-existing):/.test(line));
+    };
+    expect(lines(1, 1)).toEqual(["Notes: 1 style note (details in report.json)", "Pre-existing: 1 older issue on touched lines (details in report.json)"]);
+    expect(lines(3, 2)).toEqual(["Notes: 3 style notes (details in report.json)", "Pre-existing: 2 older issues on touched lines (details in report.json)"]);
+    expect(lines(0, 0)).toEqual([]);
+  });
+
+  // A possible issue no verifier asked about: the reviewer was under the floor.
+  const unsure = () => item("Unsure item", { severity: "minor", category: "bug", confidence: 0.55, notes: ["Fixed in 2.0."] });
+  it.each(TEXTS)("15. the %s says what is open about an issue the reviewer was not sure of", (_name, render) => {
+    const out = render(full({ possible: [unsure()] }));
+    expect(out).toContain("Is this a real problem? The reviewer was not sure");
+    expect(out).toContain("confidence 0.55");
+  });
+  it("15. the receipt gives each possible issue its number, place and question", () => {
+    const out = renderReceipt(full({ possible: [item("Open item", { notes: ["Fixed in 2.0.", QUESTION] }), unsure()] }), { html: "report.html", md: "report.md" });
+    expect(out).toContain([
+      "Not counted, numbers 3 to 4: 2 possible issues.",
+      " 3  critical security  Open item",
+      "                       app/search.py:14",
+      `                       Open question: ${QUESTION}`,
+      " 4  minor bug          Unsure item",
+      "                       app/search.py:14",
+      "                       Open question: Is this a real problem? The reviewer was not sure (confidence 0.55).",
+      "Notes: 1 style note (details in report.json)",
+    ].join("\n"));
+  });
+  it.each(TEXTS.filter(([name]) => name.startsWith("markdown")))("15. the %s does not fold a possible issue away", (_name, render) => {
+    const before = render(full()).split("Open item")[0]!;
+    expect(before.split("<details>")).toHaveLength(before.split("</details>").length);
+  });
+
+  it("16. report.json and report.html keep every note and older issue in full, and SARIF lists no older issue", () => {
+    const report = full();
+    expect(JSON.parse(renderJson(report))).toEqual(report);
+    const html = renderHtml({ report, display: null });
+    for (const title of ["Style item", "Open item", "Older item", "Oldest item"]) for (const kept of [title, `${title} problem.`, `${title} fix.`]) expect(html).toContain(kept);
+    const results = JSON.parse(renderSarif(report)).runs[0].results as { level: string; message: { text: string }; properties: Record<string, unknown> }[];
+    expect(results.map((r) => [r.message.text.split(":")[0], r.level, r.properties["openqodex.tier"]])).toEqual([["Real item", "error", undefined], ["Style item", "note", "observation"], ["Open item", "note", "possible"]]);
+  });
+
+  it("17. a number names the same item in report.html and in the findings command", () => {
+    const report = full();
+    const html = renderHtml({ report, display: null });
+    for (const [i, title] of ["Real item", "Style item", "Open item", "Older item", "Oldest item"].entries()) {
+      const card = html.split(`id="f${i + 1}"`)[1]!.split("</details>")[0]!;
+      expect(card).toContain(title);
+      expect(renderFindingDetails(report, [i + 1])).toContain(`${i + 1}. Critical security: ${title}\n`);
+    }
+    expect(renderFindingDetails(report, [3])).toContain("Possible issues (1), not counted");
+    expect(renderFindingDetails(report, [4, 5]).split("Pre-existing issues (2), not counted")).toHaveLength(2);
+    expect(html).toContain('id="possible"');
+    expect(html).toContain('id="pre-existing"');
+  });
+
+  it.each<[string, (r: Report) => string]>([
+    ...TEXTS,
+    ["findings command", (r) => renderFindingDetails(r, [1])],
+    ["sarif", renderSarif],
+    ["html", (r) => renderHtml({ report: r, display: null }).split("<textarea")[0]!],
+    ["prompt copied from the html", (r) => renderHtml({ report: r, display: null }).split('<textarea class="prompt"')[1]!.split("</textarea>")[0]!],
+  ])("19. the %s names every place of a mistake that repeats", (_name, render) => {
+    const out = render(full({ findings: [item("Real item", { notes: ["Fixed in 2.0.", "Also at lines 20, 31", "Also at lib/pay.ts:7", "Also at lib/tax.ts:9"] })] }));
+    for (const place of ["app/search.py", "lines 20, 31", "lib/pay.ts:7", "lib/tax.ts:9"]) expect(out).toContain(place);
+  });
+
+  it.each<[string, (r: Report) => string]>([...TEXTS, ["sarif", renderSarif], ["html", (r) => renderHtml({ report: r, display: null })]])("18. the %s of a report without older issues says nothing about them", (_name, render) => {
+    const { pre_existing: _older, ...before } = full();
+    const out = render(before);
+    expect(out).toBe(render({ ...before, pre_existing: [] }));
+    expect(out).not.toMatch(/pre-existing|older issue/i);
+  });
 });
 it("renders reports without possible exactly as reports with an empty list", () => {
   const report = review();
@@ -367,4 +473,252 @@ it("renders reports without possible exactly as reports with an empty list", () 
   for (const render of [(r: Report) => renderTerminal(r, { color: false }), renderMarkdown, renderSarif, (r: Report) => renderHtml({ report: r, display: null }), (r: Report) => renderReview(r, { format: "markdown" }), (r: Report) => renderReceipt(r, { html: "report.html", md: "report.md" })]) {
     expect(render(old as Report)).toBe(render({ ...report, possible: [] }));
   }
+});
+
+// The expected counts are written from the table in the design, never read
+// from the code: a staged review's stored rounds is the total of answers over
+// every session, and only answers after a session's first are corrections,
+// except an assembly session, whose every answer corrects the verifier.
+describe("11. the reviewer line's correction rounds", () => {
+  const usage = { turns: 4, input_tokens: null, output_tokens: null, cost_usd: 0.13 };
+  const session = (role: string, rounds: number): ReviewerSessionRecord => ({ role, rounds, usage, failure: null });
+  const lines = (rounds: number, sessions?: ReviewerSessionRecord[]) => {
+    const completion: CompletionRecord = { version: 1, contract: "openqodex-review-2", status: "complete", missing: [], refused: [], reviewer: { driver: "claude", version: "2.1.289", pid: null, started_at: "2026-12-04T00:00:00Z", ended_at: "2026-12-04T00:00:10Z", duration_ms: 10_000, rounds, usage, ...(sessions ? { sessions } : {}) }, snapshot: { change_id: "x", tree: null, before: "b", after: "b" }, candidates: { total: 0, disposed: 0 }, coverage: { hunks: 1, covered: 1, unread: [], files_read: [], files_not_read: [] }, outside_reads: [], trace_complete: true };
+    // A report the reviewer agent wrote names itself in reviewed_by instead.
+    const { reviewed_by: _same, ...report } = { ...review(), completion };
+    const markdown = renderReview(report, { format: "markdown" }).split("\n").find((l) => l.startsWith("Reviewer: claude"));
+    const html = renderHtml({ report, display: null }).split("\n").find((l) => l.includes("claude 2.1.289"));
+    expect(markdown, "the markdown reviewer line").toBeDefined();
+    expect(html, "the html reviewer line").toBeDefined();
+    return [markdown!, html!];
+  };
+
+  it("a single pass with one answer prints no correction round", () => {
+    for (const line of lines(1)) expect(line).not.toContain("correction round");
+  });
+  it("a single pass with three answers prints 2 correction rounds", () => {
+    for (const line of lines(3)) {
+      expect(line).toContain(", 2 correction rounds");
+      expect(line).not.toContain("$");
+    }
+  });
+  it("a staged review of three sessions with one answer each prints no correction round", () => {
+    for (const line of lines(3, [session("finder:u1:local", 1), session("finder:u2:local", 1), session("verifier:1", 1)])) expect(line).not.toContain("correction round");
+  });
+  it("a staged review with one corrected finder prints 1 correction round", () => {
+    for (const line of lines(4, [session("finder:u1:local", 2), session("finder:u2:local", 1), session("verifier:1", 1)])) expect(line).toContain(", 1 correction round");
+  });
+  it("an assembly session's one answer is 1 correction round", () => {
+    // Three answers: the stored total less one would print 2, and every
+    // session less its first answer would print none.
+    for (const line of lines(3, [session("finder:u1:local", 1), session("verifier:1", 1), session("verifier:1:assembly1", 1)])) expect(line).toContain(", 1 correction round");
+  });
+});
+
+describe("12. the receipt's usage summary line", () => {
+  const paths = { html: "/r/report.html", md: "/r/report.md", color: false };
+  const baseCompletion: CompletionRecord = {
+    version: 1,
+    contract: "openqodex-review-2",
+    status: "complete",
+    missing: [],
+    refused: [],
+    reviewer: {
+      driver: "claude",
+      version: "2.1.289",
+      pid: 42,
+      started_at: "2026-12-13T10:00:00Z",
+      ended_at: "2026-12-13T10:00:42Z",
+      duration_ms: 42_000,
+      rounds: 1,
+      usage: { turns: 6, input_tokens: 18_500, output_tokens: 2_400, cost_usd: 0.19 },
+    },
+    snapshot: { change_id: "x", tree: null, before: "b", after: "b" },
+    candidates: { total: 0, disposed: 0 },
+    coverage: { hunks: 1, covered: 1, unread: [], files_read: [], files_not_read: [] },
+    outside_reads: [],
+    trace_complete: true,
+  };
+
+  it("prints compact tokens-only usage for an agent single-pass review under 60s", () => {
+    const out = renderReceipt({ ...review(), completion: baseCompletion }, paths);
+    expect(out).toContain("Usage: 42s, 6 turns, 0.02M tokens (18,500 in, 2,400 out) (claude)");
+    expect(out).not.toContain("$");
+    expect(out).not.toContain("USD");
+    expect(out).not.toContain("null");
+    expect(out).not.toContain("NaN");
+  });
+
+  it("prints minutes, session count, tokens, model and effort for a staged multi-session review without dollar cost", () => {
+    const sess = (role: string): ReviewerSessionRecord => ({
+      role,
+      rounds: 1,
+      usage: { turns: 2, input_tokens: 58_857, output_tokens: 2_628, cost_usd: 0.32 },
+      failure: null,
+    });
+    const sessions = [
+      sess("finder:u1:local"),
+      sess("finder:u1:contracts"),
+      sess("finder:u2:local"),
+      sess("finder:u2:contracts"),
+      sess("verifier:1"),
+      sess("verifier:2"),
+      sess("verifier:3"),
+    ];
+    const completion: CompletionRecord = {
+      ...baseCompletion,
+      reviewer: {
+        ...baseCompletion.reviewer!,
+        model: "opus",
+        effort: "high",
+        duration_ms: 104_000,
+        rounds: 7,
+        usage: { turns: 14, input_tokens: 412_000, output_tokens: 18_400, cost_usd: 2.24 },
+        sessions,
+      },
+    };
+    const out = renderReceipt({ ...review(), completion }, paths);
+    expect(out).toContain("Usage: 1m 44s, 7 sessions, 0.43M tokens (412,000 in, 18,400 out) (claude opus, effort high)");
+    expect(out).not.toContain("$");
+  });
+
+  it("counts runs for Codex, not turns, omits null tokens and never renders dollar cost", () => {
+    const codexCostNull: CompletionRecord = {
+      ...baseCompletion,
+      reviewer: {
+        ...baseCompletion.reviewer!,
+        driver: "codex",
+        version: "0.160.0",
+        duration_ms: 35_000,
+        usage: { turns: 3, input_tokens: 12_000, output_tokens: 4_500, cost_usd: null },
+      },
+    };
+    const out = renderReceipt({ ...review(), completion: codexCostNull }, paths);
+    expect(out).toContain("Usage: 35s, 3 runs, 0.02M tokens (12,000 in, 4,500 out) (codex)");
+    expect(out).not.toContain("$");
+    expect(out).not.toContain("null");
+    expect(out).not.toContain("NaN");
+
+    const tokensNull: CompletionRecord = {
+      ...baseCompletion,
+      reviewer: {
+        ...baseCompletion.reviewer!,
+        duration_ms: 15_000,
+        usage: { turns: 2, input_tokens: null, output_tokens: null, cost_usd: 0.13 },
+      },
+    };
+    const outNoTokens = renderReceipt({ ...review(), completion: tokensNull }, paths);
+    expect(outNoTokens).toContain("Usage: 15s, 2 turns (claude)");
+    expect(outNoTokens).not.toContain("tokens");
+    expect(outNoTokens).not.toContain("$");
+  });
+
+  it("prints usage for a keyed model review and keeps the closing link unescaped in markdown", () => {
+    const modelCompletion: ModelCompletionRecord = {
+      contract: "openqodex-model-review-1",
+      status: "complete",
+      missing: [],
+      refused: [],
+      reviewer: { kind: "model", model: "deepseek-chat", provider: "deepseek", host: "api.deepseek.com", servedModels: [], calls: 2 },
+      snapshot: { change_id: "x", tree: null, before: "b", after: "b" },
+      candidates: { total: 0, disposed: 0 },
+      coverage: { hunks: 1, covered: 1, unread: [], files_read: [], files_not_read: [] },
+      tool_log: [],
+      attempts: [
+        { callId: "c1", purpose: "brief", attempt: 1, authorized: true, outcome: "ok", usage: { model: "deepseek-chat", inputTokens: 20_000, outputTokens: 1_200, costUsd: 0.03 }, durationMs: 32_000 },
+        { callId: "c2", purpose: "brief", attempt: 1, authorized: true, outcome: "ok", usage: { model: "deepseek-chat", inputTokens: 15_000, outputTokens: 800, costUsd: 0.02 }, durationMs: 38_000 },
+      ],
+      trace_complete: true,
+    };
+    const out = renderReceipt({ ...review(), completion: modelCompletion }, paths);
+    expect(out).toContain("Usage: 1m 10s, 2 calls, 0.04M tokens (35,000 in, 2,000 out) (deepseek deepseek-chat)");
+    expect(out).not.toContain("$");
+    const md = renderReview({ ...review(), completion: modelCompletion }, { format: "markdown" });
+    expect(md).toContain("Made by Qodex: review on every pull request at https://agents.qodex.ai/login/pr-review?utm_source=openqodex&utm_medium=local-report");
+    expect(md).not.toContain("utm\\_source");
+  });
+
+  it("prints side-by-side seat usage using the longest seat duration, summed calls, and skipping unavailable seats", () => {
+    const seats = [
+      {
+        name: "claude:opus",
+        label: "claude, model opus",
+        kind: "agent" as const,
+        lead: true,
+        status: "complete" as const,
+        merged: true,
+        findings: 1,
+        alone: 1,
+        summary: "Found one issue.",
+        duration_ms: 82_000,
+        usage: { calls: 4, input_tokens: 90_000, output_tokens: 6_000, cost_usd: 0.42 },
+      },
+      {
+        name: "codex",
+        label: "codex",
+        kind: "agent" as const,
+        lead: false,
+        status: "complete" as const,
+        merged: true,
+        findings: 0,
+        alone: 0,
+        summary: "No issues.",
+        duration_ms: 45_000,
+        usage: { calls: 2, input_tokens: 30_000, output_tokens: 2_500, cost_usd: null },
+      },
+      {
+        name: "antigravity",
+        label: "antigravity",
+        kind: "agent" as const,
+        lead: false,
+        status: "unavailable" as const,
+        reason: "not installed",
+        merged: false,
+        findings: 0,
+        alone: 0,
+        summary: null,
+        duration_ms: 999_000,
+        usage: { calls: 99, input_tokens: 1, output_tokens: 1, cost_usd: 9.99 },
+      },
+    ];
+    const out = renderReceipt({ ...review(), seats }, paths);
+    const usageLine = out.split("\n").find((l) => l.startsWith("Usage:"));
+    expect(usageLine).toBe("Usage: 1m 22s, 6 calls, 0.13M tokens (120,000 in, 8,500 out) (claude:opus, codex)");
+    expect(usageLine).not.toContain("antigravity");
+    expect(usageLine).not.toContain("$");
+  });
+
+  it("uses timings.reviewer_ms instead of summing overlapping staged model attempts", () => {
+    const stagedModelCompletion: ModelCompletionRecord = {
+      contract: "openqodex-model-review-1",
+      status: "complete",
+      missing: [],
+      refused: [],
+      reviewer: { kind: "model", model: "deepseek-chat", provider: "deepseek", host: "api.deepseek.com", servedModels: [], calls: 2 },
+      snapshot: { change_id: "x", tree: null, before: "b", after: "b" },
+      candidates: { total: 0, disposed: 0 },
+      coverage: { hunks: 1, covered: 1, unread: [], files_read: [], files_not_read: [] },
+      tool_log: [],
+      sessions: [
+        { role: "finder:u1:local", rounds: 1, usage: { turns: 1, input_tokens: 20_000, output_tokens: 1_200, cost_usd: 0.03 }, failure: null },
+        { role: "finder:u1:contracts", rounds: 1, usage: { turns: 1, input_tokens: 15_000, output_tokens: 800, cost_usd: 0.02 }, failure: null },
+      ],
+      attempts: [
+        { callId: "c1", purpose: "find", attempt: 1, authorized: true, outcome: "ok", usage: { model: "deepseek-chat", inputTokens: 20_000, outputTokens: 1_200, costUsd: 0.03 }, durationMs: 40_000 },
+        { callId: "c2", purpose: "find", attempt: 1, authorized: true, outcome: "ok", usage: { model: "deepseek-chat", inputTokens: 15_000, outputTokens: 800, costUsd: 0.02 }, durationMs: 45_000 },
+      ],
+      trace_complete: true,
+    };
+    const withTimings = renderReceipt(
+      { ...review(), completion: stagedModelCompletion, timings: { change_ms: 100, scan_ms: 200, graph_ms: 0, brief_ms: 50, reviewer_ms: 48_000, finalize_ms: 50, total_ms: 48_400 } },
+      paths,
+    );
+    expect(withTimings.split("\n").find((l) => l.startsWith("Usage:"))).toBe(
+      "Usage: 48s, 2 sessions, 0.04M tokens (35,000 in, 2,000 out) (deepseek deepseek-chat)",
+    );
+    const withoutTimings = renderReceipt({ ...review(), completion: stagedModelCompletion }, paths);
+    expect(withoutTimings.split("\n").find((l) => l.startsWith("Usage:"))).toBe(
+      "Usage: 2 sessions, 0.04M tokens (35,000 in, 2,000 out) (deepseek deepseek-chat)",
+    );
+  });
 });

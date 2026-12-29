@@ -8,9 +8,11 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { buildGraph } from "../../index.js";
-import type { FrameworkEdge, Graph, Registration } from "../../index.js";
-import { expectLinear, pluginCpuMs } from "../../test-timing.js";
+import { buildGraph, PLUGINS } from "../../index.js";
+import type { FrameworkEdge, FrameworkPlugin, Graph, Registration } from "../../index.js";
+import { projectFolder } from "../../resolve.js";
+import { expectLinear, expectLinearRepeated, growthTests, pluginCpuMs, repeatedCpuMs } from "../../test-timing.js";
+import { runFrameworks } from "../stage.js";
 import { MAX_MATCH_WORK, MAX_PATTERN_SEGMENTS, MAX_REGISTRATIONS } from "./resolve.js";
 
 // Every repository a test here makes, removed once all of them have run.
@@ -133,24 +135,55 @@ describe("the Next.js plugin when the matching budget runs out", () => {
 });
 
 describe("the Next.js plugin on files of thousands of server actions", () => {
-  it("finds each server action's definition in constant time, so a file of thousands of functions stays linear", async () => {
-    // Ten files, each of `plain` plain functions, then `inline` inline server actions below them.
-    const actionFiles = (plain: number, inline: number): Record<string, string> => {
-      const files: Record<string, string> = { "package.json": pkg("actions"), "app/page.tsx": page("Home") };
-      for (let f = 0; f < 10; f++) {
-        const plainLines = Array.from({ length: plain }, (_, i) => `function b${i}(){}`);
-        const actions = Array.from({ length: inline }, (_, i) => `async function a${i}(){"use server"}`);
-        files[`app/actions${f}.ts`] = `${[...plainLines, ...actions].join("\n")}\n`;
-      }
-      return files;
-    };
-    const root = repo(actionFiles(9000, 1900));
-    const quarter = repo(actionFiles(2250, 475));
-    const build = (repoRoot: string) => () => buildGraph({ repoRoot, store: null, budgetMs: 120_000 });
-    const graph = await build(root)();
+  // Ten files, each of `plain` plain functions, then `inline` inline server actions below them.
+  const actionFiles = (plain: number, inline: number): Record<string, string> => {
+    const files: Record<string, string> = { "package.json": pkg("actions"), "app/page.tsx": page("Home") };
+    for (let f = 0; f < 10; f++) {
+      const plainLines = Array.from({ length: plain }, (_, i) => `function b${i}(){}`);
+      const actions = Array.from({ length: inline }, (_, i) => `async function a${i}(){"use server"}`);
+      files[`app/actions${f}.ts`] = `${[...plainLines, ...actions].join("\n")}\n`;
+    }
+    return files;
+  };
+  const build = (repoRoot: string) => () => buildGraph({ repoRoot, store: null, budgetMs: 120_000 });
+  it("finds each server action's definition in a file of thousands of functions", async () => {
+    const graph = await build(repo(actionFiles(9000, 1900)))();
     const actions = (graph.frameworks?.entities ?? []).filter((e): e is Registration => e.kind === "registration" && e.plugin === "nextjs" && e.site.file.startsWith("app/actions"));
     // The actions fill the build's MAX_REGISTRATIONS routes, the page among them.
     expect(actions.length).toBe(MAX_REGISTRATIONS - 1);
-    expectLinear("the Next.js plugin on files of 2,725 and of 10,900 functions", await pluginCpuMs(build(quarter), "nextjs"), await pluginCpuMs(build(root), "nextjs"));
   }, 600_000);
+
+  growthTests("in constant time", () => {
+    it("finds each server action's definition in constant time, so a file of thousands of functions stays linear", async () => {
+      expectLinear("the Next.js plugin on files of 2,725 and of 10,900 functions", await pluginCpuMs(build(repo(actionFiles(2250, 475))), "nextjs"), await pluginCpuMs(build(repo(actionFiles(9000, 1900))), "nextjs"));
+    }, 600_000);
+  });
+});
+
+describe("the Next.js plugin on a monorepo of many Next.js projects", () => {
+  // Way it could fail: a lookup per route file or per project (its router,
+  // its package.json, its declared next) scans every project or every
+  // router, so a monorepo of many applications costs projects squared.
+  const monorepo = async (projects: number): Promise<() => void> => {
+    const files: Record<string, string> = {};
+    for (let p = 0; p < projects; p++) {
+      files[`apps/p${p}/package.json`] = pkg(`p${p}`);
+      for (let i = 0; i < 6; i++) files[`apps/p${p}/app/r${i}/page.tsx`] = page(`P${i}`);
+    }
+    const graph = await buildGraph({ repoRoot: repo(files), store: null, budgetMs: 300_000 });
+    const paths = Object.keys(files).sort();
+    const nextjs = PLUGINS.find((p) => p.id === "nextjs") as FrameworkPlugin;
+    // A fresh model and project lookup each run, so no answer kept from an earlier run hides the work.
+    return () => {
+      const model = { ...graph.model, node: [...graph.model.node] };
+      const data = runFrameworks({ files: [], paths, nodes: graph.nodes, defsByFile: graph.defsByFile, edges: [], world: {} as never, model, projectOf: (file) => projectFolder(model, [], file), plugins: [nextjs] });
+      if (data.apps.length !== projects) throw new Error(`${data.apps.length} applications for ${projects} projects`);
+    };
+  };
+
+  growthTests("in time linear in the projects", () => {
+    it("finds every route's router and project in time linear in the projects", async () => {
+      await expectLinearRepeated("the Next.js plugin on monorepos of 250 and of 1,000 projects", repeatedCpuMs(await monorepo(250)), repeatedCpuMs(await monorepo(1000)));
+    }, 600_000);
+  });
 });

@@ -7,12 +7,13 @@
 // evidence record is checked; a plugin that emits an invalid one has that
 // record dropped and the count reported, never published.
 import { createHash } from "node:crypto";
-import type { ProjectModel } from "../discovery/projects.js";
+import type { NodeProject, ProjectModel } from "../discovery/projects.js";
 import { normalisePy } from "../discovery/projects.js";
 import type { World } from "../resolve.js";
-import type { FileFacts, GraphEdge, GraphNode } from "../types.js";
+import type { FileFacts, GraphEdge, GraphNode, Lang } from "../types.js";
 import { FRAMEWORK_EDGE_KINDS, MAX_ENTITIES_PER_APP, MAX_EDGES_PER_APP, RESERVED_FACT_KINDS, validateFrameworkEvidence } from "./plugin.js";
-import type { Detection, Entity, FrameworkEdge, FrameworkFactBase, FrameworkPlugin, FrameworkUnknown, PluginIndex, RoleAssignment } from "./plugin.js";
+import type { Detection, Entity, FrameworkCall, FrameworkEdge, FrameworkFactBase, FrameworkPlugin, FrameworkUnknown, PluginIndex, RoleAssignment } from "./plugin.js";
+import { validateEvidence } from "../model/records.js";
 import { PLUGINS, pluginsKey } from "./registry.js";
 import { deriveTestCalls } from "./shared/tests.js";
 
@@ -23,7 +24,8 @@ export const FRAMEWORK_DATA_VERSION = 2;
 export { MAX_ENTITIES_PER_APP, MAX_EDGES_PER_APP } from "./plugin.js";
 
 // Applies the caps to one plugin's output, in the order the plugin emitted it.
-function capPerApp(plugin: string, entities: Entity[], edges: FrameworkEdge[], unknowns: FrameworkUnknown[]): { entities: Entity[]; edges: FrameworkEdge[] } {
+// What no application reaches may be in any project, so its cut reaches the build.
+export function capPerApp(plugin: string, entities: Entity[], edges: FrameworkEdge[], unknowns: FrameworkUnknown[]): { entities: Entity[]; edges: FrameworkEdge[] } {
   const count = new Map<string, number>();
   const droppedIds = new Set<string>();
   const droppedPerApp = new Map<string, number>();
@@ -47,8 +49,8 @@ function capPerApp(plugin: string, entities: Entity[], edges: FrameworkEdge[], u
     droppedEdges.set(k, (droppedEdges.get(k) ?? 0) + 1);
     return false;
   });
-  for (const [k, n] of droppedPerApp) unknowns.push({ plugin, site: null, scope: k === "-" ? { project: "" } : { app: k }, affects: ["handles", "renders", "tests"], cause: "fan-out-capped", name: null, note: `${n} entities past the ${MAX_ENTITIES_PER_APP} kept for one application were left out`, count: n, exact: true });
-  for (const [k, n] of droppedEdges) unknowns.push({ plugin, site: null, scope: k === "-" ? { project: "" } : { app: k }, affects: ["handles", "renders", "tests"], cause: "fan-out-capped", name: null, note: `${n} edges past the ${MAX_EDGES_PER_APP} kept for one application were left out`, count: n, exact: true });
+  for (const [k, n] of droppedPerApp) unknowns.push({ plugin, site: null, scope: k === "-" ? { build: true } : { app: k }, affects: ["handles", "renders", "tests"], cause: "fan-out-capped", name: null, note: `${n} entities past the ${MAX_ENTITIES_PER_APP} kept for one application were left out`, count: n, exact: true });
+  for (const [k, n] of droppedEdges) unknowns.push({ plugin, site: null, scope: k === "-" ? { build: true } : { app: k }, affects: ["handles", "renders", "tests"], cause: "fan-out-capped", name: null, note: `${n} edges past the ${MAX_EDGES_PER_APP} kept for one application were left out`, count: n, exact: true });
   return { entities: keptEntities, edges: keptEdges };
 }
 
@@ -57,6 +59,8 @@ export type PluginRun = {
   version: number;
   status: "ok" | "failed" | "not-detected" | "stopped";
   reason: string | null;
+  // Why the plugin was stopped when `status` is "stopped": "budget" when omitted.
+  stoppedBy?: "budget" | "memory";
   apps: number;
   ms: number;
   invalid: number; // evidence records dropped by the check
@@ -84,8 +88,19 @@ export type StageInput = {
   world: World;
   model: ProjectModel;
   projectOf: (file: string) => string;
+  // The languages of the repository's source files, the ones left unread
+  // too. A plugin of none of them is not run; every plugin runs when not set.
+  languages?: ReadonlySet<Lang>;
   plugins?: readonly FrameworkPlugin[];
   stop?: () => boolean;
+  // Which bound stopped the plugin when `stop` said yes: "budget" when not set.
+  stopBy?: () => "budget" | "memory";
+  // What ran out when `stop` said yes, for the reason of a plugin it kept
+  // from running: "the budget ran out" when not set.
+  stopCause?: () => string;
+  // Where the plugins' calls go (PluginOutput.calls), each checked; the
+  // build adds them to the code graph's calls edges.
+  calls?: FrameworkCall[];
 };
 
 // What the plugins' output depends on besides the source files. Folded into
@@ -105,8 +120,10 @@ export function emptyFrameworkData(fingerprint = ""): FrameworkData {
 }
 
 // What every plugin's index reads alike, made once per build: each file's
-// language facts, and every path sorted.
-type Shared = { facts: Map<string, FileFacts>; sortedPaths: string[] };
+// language facts, and every path sorted. Built on first use and kept for
+// every plugin after: each file's definitions for enclosing(), the
+// package.json projects by folder, and whether any project declares an npm name.
+type Shared = { facts: Map<string, FileFacts>; sortedPaths: string[]; spans: Map<string, GraphNode[]>; nodeByDir: Map<string, NodeProject[]> | null; npmAny: Map<string, boolean> };
 
 function makeIndex(input: StageInput, shared: Shared, out: Map<string, GraphEdge[]>, plugin: FrameworkPlugin, dropped: FrameworkUnknown[]): PluginIndex {
   const { facts, sortedPaths } = shared;
@@ -137,7 +154,7 @@ function makeIndex(input: StageInput, shared: Shared, out: Map<string, GraphEdge
     if (kept.length > 0) valid.set(f.path, kept);
   }
   const factFiles = [...valid.keys()].sort();
-  const spans = new Map<string, GraphNode[]>();
+  const { spans } = shared;
   const symbolsOf = (file: string): GraphNode[] => input.defsByFile.get(file) ?? [];
   return {
     paths: () => sortedPaths,
@@ -168,7 +185,16 @@ function makeIndex(input: StageInput, shared: Shared, out: Map<string, GraphEdge
       if (ecosystem === "python") return input.model.pyDeclared.has(normalisePy(name));
       if (ecosystem === "gems") return input.model.gems.has(name);
       if (ecosystem === "go") return input.model.goRequires.some((r) => r === name || r.startsWith(`${name}/`));
-      return input.model.node.some((p) => (project === "" || p.dir === project) && p.pkg.deps.has(name));
+      if (project === "") {
+        let any = shared.npmAny.get(name);
+        if (any === undefined) shared.npmAny.set(name, (any = input.model.node.some((p) => p.pkg.deps.has(name))));
+        return any;
+      }
+      if (shared.nodeByDir === null) {
+        shared.nodeByDir = new Map();
+        for (const p of input.model.node) (shared.nodeByDir.get(p.dir) ?? shared.nodeByDir.set(p.dir, []).get(p.dir))?.push(p);
+      }
+      return (shared.nodeByDir.get(project) ?? []).some((p) => p.pkg.deps.has(name));
     },
   };
 }
@@ -178,15 +204,22 @@ export function runFrameworks(input: StageInput): FrameworkData {
   const data = emptyFrameworkData(contextFingerprint(input.paths, plugins));
   const out = new Map<string, GraphEdge[]>();
   for (const e of input.edges) if (e.kind === "calls") (out.get(e.from) ?? out.set(e.from, []).get(e.from))?.push(e);
-  const shared: Shared = { facts: new Map(), sortedPaths: [...input.paths].sort() };
+  const shared: Shared = { facts: new Map(), sortedPaths: [...input.paths].sort(), spans: new Map(), nodeByDir: null, npmAny: new Map() };
   for (const f of input.files) shared.facts.set(f.path, f.facts);
   for (const plugin of plugins) {
     const started = performance.now();
     const run: PluginRun = { id: plugin.id, version: plugin.version, status: "ok", reason: null, apps: 0, ms: 0, invalid: 0 };
     data.plugins.push(run);
+    // Asked before the budget: its framework is not here, so it misses nothing.
+    if (input.languages && !plugin.languages.some((l) => input.languages?.has(l))) {
+      run.status = "not-detected";
+      continue;
+    }
     if (input.stop?.()) {
       run.status = "stopped";
-      run.reason = "the budget ran out before this plugin ran";
+      const by = input.stopBy?.() ?? "budget";
+      run.stoppedBy = by;
+      run.reason = `${input.stopCause?.() ?? (by === "memory" ? "the memory bound was reached" : "the budget ran out")} before this plugin ran`;
       continue;
     }
     const dropped: FrameworkUnknown[] = [];
@@ -202,6 +235,11 @@ export function runFrameworks(input: StageInput): FrameworkData {
           return false;
         });
       const roles = keep(result.roles);
+      const calls = (result.calls ?? []).filter((c) => {
+        if (validateEvidence({ kind: c.evidence, tier: c.tier, via: c.via, note: c.note, rule: c.rule }) === null) return true;
+        run.invalid++;
+        return false;
+      });
       const unknowns = [...dropped, ...result.unknowns];
       const capped = capPerApp(plugin.id, result.entities, [...keep(result.edges), ...deriveTestCalls(plugin.id, roles, index)], unknowns);
       const edges = capped.edges;
@@ -212,6 +250,7 @@ export function runFrameworks(input: StageInput): FrameworkData {
       for (const e of capped.entities) data.entities.push(e);
       for (const e of edges) data.edges.push(e);
       for (const u of unknowns) data.unknowns.push(u);
+      if (input.calls) for (const c of calls) input.calls.push(c);
       if (run.invalid > 0) run.reason = `${run.invalid} evidence records failed the check and were left out`;
     } catch (error) {
       // A plugin that fails contributes nothing to this build.

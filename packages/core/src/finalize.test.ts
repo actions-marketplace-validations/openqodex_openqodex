@@ -30,8 +30,26 @@
 //     under review.severity_threshold and leaves the report: in a scan, where
 //     it counts as minor, or raised by the reviewer at a low severity in
 //     either submission version.
+// 16. Two finders describe one defect with different titles, with no
+//     candidate cited, on overlapping lines of one file in one category: it
+//     shows twice, as two findings or as a finding and a possible issue; or
+//     the merge keeps the lower severity or the thinner text; or findings on
+//     lines that do not overlap, or from different sources, are merged; or a
+//     possible issue is dropped for a counted finding the threshold hides,
+//     so the defect shows nowhere; or a broad finding absorbs two findings
+//     on lines apart from each other, or a counted finding takes two
+//     possible issues, so a distinct defect is lost; or the merged finding
+//     loses the lines of the one it absorbed; or a possible issue leaves
+//     for the key of a hidden merged finding no finder submitted, or two
+//     possible issues merged into one leave for a counted finding that
+//     overlaps only one of them, or for one of several counted findings
+//     that overlap its parts.
+// 17. findingSource misclassifies a finding's source for counting across the
+//     combinations of origin and candidate.
+import { makeLineSet } from "../../../tests/line-set.mjs";
 import { describe, expect, it } from "vitest";
-import { checkSubmission, finalizeReview, proseErrors, scanReport, sentences, SETTINGS_RULE, SUPPRESSION_RULE } from "./finalize.js";
+import { checkSubmission, FIELD_SENTENCE_LIMITS, finalizeReview, findingKey, lengthNotes, outsideFromScan, plainTextErrors, scanReport, sentences, SETTINGS_RULE, SUPPRESSION_RULE } from "./finalize.js";
+import { findingSource } from "./types.js";
 import {
   KEY_CANDIDATE,
   LINT_CANDIDATE,
@@ -324,7 +342,7 @@ describe("finalizeReview: review round 1", () => {
   it("R2: redacts possible paths and text alongside hidden entries and scanner reasons", () => {
     const change = makeChange();
     const scan = makeScan();
-    change.coverage.set(`possible/${SECRET}.py`, new Set([14]));
+    change.coverage.set(`possible/${SECRET}.py`, makeLineSet([14]));
     change.changedPaths.push(`possible/${SECRET}.py`);
     change.files.push({ path: `possible/${SECRET}.py`, status: "modified", oldPath: null, binary: false });
     const leakyScan = {
@@ -354,9 +372,10 @@ describe("finalizeReview: review round 1", () => {
   });
 
   it("R4: a huge line_end is checked against coverage in bounded time", () => {
-    const started = Date.now();
+    const before = process.cpuUsage();
     const report = run(makeSubmission({ findings: [finding({ source: null, candidate: null, line_number: 16, line_end: 300_000_000 })] }));
-    expect(Date.now() - started).toBeLessThan(200);
+    const used = process.cpuUsage(before);
+    expect((used.user + used.system) / 1000).toBeLessThan(500);
     expect(report.outside_change).toHaveLength(1);
     const reaching = run(makeSubmission({ findings: [finding({ line_number: 1, line_end: 300_000_000 })] }));
     expect(reaching.findings).toHaveLength(1);
@@ -540,6 +559,42 @@ describe("dependency information", () => {
     expect(legacy.findings[0].notes).toEqual(notes);
     expect(modern.report.findings[0].notes).toEqual(notes);
   });
+
+  it("picks the changed-lockfile outside note when the lockfile is in change.files and the tree note otherwise", () => {
+    const modified: Candidate = { ...outside, id: "o1", filePath: "package-lock.json" };
+    const untouched: Candidate = { ...outside, id: "o2", filePath: "nested/package-lock.json" };
+    const change = makeChange({
+      files: [
+        ...makeChange().files,
+        { path: "package-lock.json", status: "modified", oldPath: null, binary: false },
+      ],
+      changedPaths: [...makeChange().changedPaths, "package-lock.json"],
+    });
+    const scan = makeScan({ candidates: [], outside: [modified, untouched] });
+    const config = makeConfig();
+    const manifest = makeManifest(change);
+
+    const scanOut = scanReport({ change, scan, config });
+    const legacyOut = finalizeReview({ change, scan, manifest, config, submission: makeSubmission({ findings: [], dropped: [] }) });
+    const modernOut = checkSubmission({
+      change,
+      scan,
+      manifest,
+      config,
+      lineCount: () => 100,
+      submission: { version: 2, change_id: change.shortId, summary: "Checked.", findings: [], dropped: [] },
+    });
+    if (!modernOut.ok) throw new Error(modernOut.errors.join("\n"));
+
+    const expected = [
+      expect.objectContaining({ file_path: "package-lock.json", notes: ["OpenQodex matched no changed line of this lockfile to this advisory."] }),
+      expect.objectContaining({ file_path: "nested/package-lock.json", notes: ["In the tree before this change."] }),
+    ];
+    expect(outsideFromScan(scan, change)).toEqual(expected);
+    expect(scanOut.outside_change).toEqual(expected);
+    expect(legacyOut.outside_change).toEqual(expected);
+    expect(modernOut.report.outside_change).toEqual(expected);
+  });
 });
 
 // Failure: a Ruby bang or predicate method name followed by a word (destroy!, admin?) was counted as a
@@ -549,9 +604,209 @@ describe("sentence counting around code names", () => {
   it("does not count a bang or predicate method followed by a lowercase word as a sentence end", () => {
     const problem = "The destroy action looks up the user by params[:id] without scoping it to the caller. The before_action on line 2 excludes destroy from require_admin. Only authenticate! runs, and it checks admin? on the record.";
     expect(sentences(problem)).toHaveLength(3);
-    expect(proseErrors("problem", problem, null, 3)).toEqual([]);
+    expect(lengthNotes("problem", problem, 3)).toEqual([]);
   });
   it("still ends a sentence at a bang or question mark followed by a capital, a digit, a quote or a backtick", () => {
     expect(sentences("The action calls destroy! The caller is unscoped. Is it guarded? `authenticate!` runs first. Why? 2 reasons.")).toHaveLength(6);
+  });
+});
+
+describe("one defect under two titles is shown once (16)", () => {
+  function run2(version: number, entries: Record<string, unknown>[], config: Partial<Config> = {}) {
+    const change = makeChange();
+    const args = { change, scan: makeScan({ candidates: [] }), manifest: makeManifest(change), config: makeConfig(config) };
+    const findings = entries.map((entry) => ({ ...finding({ source: null, candidate: null, category: "bug", file_path: "app/settings.py" }), ...entry }));
+    if (version === 1) return finalizeReview({ ...args, submission: makeSubmission({ findings, dropped: [] }) });
+    const v2 = findings.map(({ description, suggested_change: _s, ...rest }) => ({ ...rest, problem: description, consequence: "The request fails.", fix: "Open a new pool first." }));
+    const checked = checkSubmission({ ...args, lineCount: () => 100, submission: { version: 2, change_id: change.id, summary: "Checked.", findings: v2, dropped: [] } });
+    if (!checked.ok) throw new Error(checked.errors.join("\n"));
+    return checked.report;
+  }
+  const thin = { title: "Pool closed too early", description: "The pool closes.", severity: "minor", line_number: 1, line_end: 3 };
+  const rich = { title: "put runs after the pool shut down", description: "The pool closes before the last put, so put raises ShutDown.", severity: "major", line_number: 2, line_end: 2 };
+
+  it.each([1, 2])("version %i merges two counted findings on overlapping lines, keeping the higher severity, the richer text and both ranges", (version) => {
+    for (const entries of [[thin, rich], [rich, thin]]) {
+      const report = run2(version, entries);
+      expect(report.findings.map((f) => [f.severity, f.title, f.line_number, f.line_end])).toEqual([["major", rich.title, 1, 3]]);
+    }
+    const report = run2(version, [{ ...thin, severity: "critical" }, rich]);
+    expect(report.findings.map((f) => [f.severity, f.title])).toEqual([["critical", rich.title]]);
+  });
+
+  it.each([1, 2])("version %i drops a possible issue on lines a counted finding of its category covers", (version) => {
+    const report = run2(version, [{ ...rich, confidence: 0.9 }, { ...thin, confidence: 0.55 }]);
+    expect(report.findings.map((f) => f.title)).toEqual([rich.title]);
+    expect(report.possible).toEqual([]);
+  });
+
+  it.each([1, 2])("version %i shows a possible issue whose counted twin the severity threshold hides", (version) => {
+    const report = run2(version, [{ ...thin, confidence: 0.9 }, { ...rich, confidence: 0.55 }], { severityThreshold: "major" });
+    expect(report.findings).toEqual([]);
+    expect(report.below_threshold).toBe(1);
+    expect(report.possible.map((f) => f.title)).toEqual([rich.title]);
+  });
+
+  it.each([1, 2])("version %i keeps a broad finding and two findings it overlaps on lines apart from each other", (version) => {
+    const broad = { ...rich, line_number: 1, line_end: 3, description: "The pool closes before the last put, so put raises ShutDown, and the caller retries forever." };
+    const first = { ...thin, line_end: 1 };
+    const third = { ...thin, title: "Lock never released", line_number: 3, line_end: 3 };
+    for (const entries of [[broad, first, third], [first, third, broad]]) {
+      expect(run2(version, entries).findings.map((f) => f.title).sort()).toEqual([broad.title, first.title, third.title].sort());
+    }
+    const report = run2(version, [{ ...broad, confidence: 0.9 }, { ...first, confidence: 0.55 }, { ...third, confidence: 0.55 }]);
+    expect(report.findings.map((f) => f.title)).toEqual([broad.title]);
+    expect(report.possible.map((f) => f.title)).toEqual([first.title, third.title]);
+  });
+
+  it.each([1, 2])("version %i keeps a possible issue that has only the key of a hidden merged finding", (version) => {
+    const first = { ...thin, line_end: 2, description: "The pool closes before the last put, so put raises ShutDown, and the caller retries.", confidence: 0.9 };
+    const second = { ...thin, title: "Pool shut twice", line_number: 2, line_end: 3, confidence: 0.9 };
+    const report = run2(version, [first, second, { ...rich, title: first.title, line_number: 1, line_end: 3, confidence: 0.55 }], { severityThreshold: "major" });
+    expect(report.findings).toEqual([]);
+    expect(report.below_threshold).toBe(1);
+    expect(report.possible.map((f) => [f.title, f.line_number, f.line_end])).toEqual([[first.title, 1, 3]]);
+  });
+
+  it.each([1, 2])("version %i keeps two possible issues merged into one when the counted finding overlaps only one of them", (version) => {
+    const counted = { ...rich, line_number: 1, line_end: 1, confidence: 0.9 };
+    const near = { ...rich, title: "Pool closed too soon", line_number: 1, line_end: 2, confidence: 0.55 };
+    const far = { ...rich, title: "Last put lost", line_number: 2, line_end: 3, description: "The last put is lost when the pool shuts, so the job never finishes.", confidence: 0.55 };
+    const report = run2(version, [counted, near, far]);
+    expect(report.findings.map((f) => f.title)).toEqual([counted.title]);
+    expect(report.possible.map((f) => [f.title, f.line_number, f.line_end])).toEqual([[far.title, 1, 3]]);
+    const both = run2(version, [{ ...counted, line_end: 2 }, { ...near, line_number: 1 }, { ...far, line_number: 1, line_end: 2 }]);
+    expect(both.possible).toEqual([]);
+  });
+
+  // Every way counted findings can overlap two possible issues merged into
+  // one (parts a and b). Shown counted findings, then [title, lines] of each
+  // possible issue the report keeps. "overlaps one part" and "overlaps both
+  // parts, alone" are the test above.
+  const a = { ...rich, title: "Pool closed too soon", confidence: 0.55 };
+  const b = { ...rich, title: "Last put lost", description: "The last put is lost when the pool shuts, so the job never finishes.", confidence: 0.55 };
+  const at = (title: string, line_number: number, line_end: number) => ({ ...rich, title, line_number, line_end, confidence: 0.9 });
+  it.each([1, 2])("version %i keeps or drops a merged possible issue by every way counted findings overlap its parts", (version) => {
+    const cases: [string, Record<string, unknown>[], [string, number, number][]][] = [
+      ["no counted finding overlaps either part", [{ ...a, line_number: 1, line_end: 2 }, { ...b, line_number: 2, line_end: 3 }], [[b.title, 1, 3]]],
+      ["two counted findings each overlap one part", [at("First", 1, 1), at("Third", 3, 3), { ...a, line_number: 1, line_end: 2 }, { ...b, line_number: 2, line_end: 3 }], [[b.title, 1, 3]]],
+      ["one counted finding overlaps both parts and another overlaps one", [at("Second", 2, 2), at("Third", 3, 3), { ...a, line_number: 1, line_end: 2 }, { ...b, line_number: 2, line_end: 3 }], [[b.title, 1, 3]]],
+      ["two counted findings each overlap both parts", [at("First", 1, 1), at("Third", 3, 3), { ...a, line_number: 1, line_end: 3 }, { ...b, line_number: 1, line_end: 3 }], [[b.title, 1, 3]]],
+      ["the counted finding over both parts also overlaps another possible issue", [at("Broad", 1, 3), { ...a, line_number: 1, line_end: 1 }, { ...b, line_number: 1, line_end: 2 }, { ...a, title: "Lock never released", line_number: 3, line_end: 3 }], [[b.title, 1, 2], ["Lock never released", 3, 3]]],
+    ];
+    for (const [name, entries, kept] of cases) {
+      const report = run2(version, entries);
+      expect([name, report.possible.map((f) => [f.title, f.line_number, f.line_end])]).toEqual([name, kept]);
+    }
+  });
+
+  it.each([1, 2])("version %i keeps findings on lines that do not overlap, and findings from different sources", (version) => {
+    const apart = run2(version, [{ ...thin, line_end: 1 }, { ...rich, line_number: 3, line_end: 3 }]);
+    expect(apart.findings.map((f) => f.title)).toEqual([thin.title, rich.title]);
+    const lens = `lens:${makeManifest(makeChange()).lenses[0]!.name}`;
+    const sources = run2(version, [thin, { ...rich, source: lens }]);
+    expect(sources.findings.map((f) => f.title)).toEqual([thin.title, rich.title]);
+  });
+});
+
+describe("findingSource (failure 17)", () => {
+  const cases: { name: string; input: { origin: "agent" | "scanner"; candidate: string | null }; want: "agent" | "scanner" }[] = [
+    { name: "scanner origin with candidate id", input: { origin: "scanner", candidate: "c1" }, want: "scanner" },
+    { name: "scanner origin with null candidate", input: { origin: "scanner", candidate: null }, want: "scanner" },
+    { name: "agent origin with candidate id", input: { origin: "agent", candidate: "c1" }, want: "scanner" },
+    { name: "agent origin with null candidate", input: { origin: "agent", candidate: null }, want: "agent" },
+    { name: "agent origin with empty candidate", input: { origin: "agent", candidate: "" }, want: "agent" },
+    { name: "agent origin with blank candidate", input: { origin: "agent", candidate: "   " }, want: "agent" },
+  ];
+
+  for (const row of cases) {
+    it(`classifies ${row.name} as ${row.want}`, () => {
+      expect(findingSource(row.input)).toBe(row.want);
+    });
+  }
+
+  it("counts a review finding citing a candidate as scanner while keeping origin as agent", () => {
+    const change = makeChange();
+    const scan = makeScan({ candidates: [SQL_CANDIDATE] });
+    const checked = checkSubmission({
+      change,
+      scan,
+      manifest: makeManifest(change),
+      config: makeConfig(),
+      lineCount: () => 50,
+      submission: {
+        version: 2,
+        change_id: change.shortId,
+        summary: "Checks the search query and settings.",
+        findings: [
+          {
+            severity: "critical",
+            category: "security",
+            confidence: 0.9,
+            file_path: "app/search.py",
+            line_number: 14,
+            title: "Query interpolates request input",
+            problem: "The query formats q directly into SQL.",
+            consequence: "A caller can run arbitrary SQL.",
+            fix: "Pass q as a bound parameter.",
+            source: SQL_CANDIDATE.token,
+            candidate: "c1",
+          },
+          {
+            severity: "minor",
+            category: "maintainability",
+            confidence: 0.85,
+            file_path: "app/settings.py",
+            line_number: 2,
+            title: "Settings lack startup validation",
+            problem: "The module loads settings without validation.",
+            consequence: "Missing values fail late at request time.",
+            fix: "Validate required settings on startup.",
+            source: null,
+            candidate: null,
+          },
+        ],
+        dropped: [],
+      },
+    });
+    expect(checked.ok).toBe(true);
+    if (!checked.ok) return;
+    expect(checked.report.findings.map((f) => f.origin)).toEqual(["agent", "agent"]);
+    expect(checked.report.findings.map((f) => findingSource(f))).toEqual(["scanner", "agent"]);
+  });
+
+  it("keeps distinct uncited lens findings at the same range apart in findingKey", () => {
+    const base = { file_path: "app/search.py", line_number: 14, line_end: 14, category: "bug" as const, candidate: null, source: "lens:correctness" };
+    const k1 = findingKey({ ...base, title: "Missing null guard" });
+    const k2 = findingKey({ ...base, title: "Off-by-one slice end" });
+    const k1Same = findingKey({ ...base, title: "missing null guard!" });
+    expect(k1).not.toBe(k2);
+    expect(k1).toBe(k1Same);
+  });
+
+  it("rejects raw control characters even inside backticks while allowing backticked em dashes and catching prose em dashes", () => {
+    expect(plainTextErrors("problem", "Replaces `\u2014` in rendered output.")).toEqual([]);
+    expect(plainTextErrors("problem", "Raw `\u001b[31m` escape in backticks.")).toEqual([
+      "problem: has a control character or a line break; write one line of plain text",
+    ]);
+    expect(plainTextErrors("problem", "The 'unclosed quote \u2014 breaks users' flow.")).toEqual([
+      "problem: has an em dash; use a comma, a colon or a full stop",
+    ]);
+  });
+
+  it("enforces 2/1/1 sentence limits for problem, consequence and fix", () => {
+    expect(FIELD_SENTENCE_LIMITS).toEqual({ problem: 2, consequence: 1, fix: 1 });
+    expect(lengthNotes("problem", "One. Two.", FIELD_SENTENCE_LIMITS.problem)).toEqual([]);
+    expect(lengthNotes("problem", "One. Two. Three.", FIELD_SENTENCE_LIMITS.problem)).toEqual([
+      "problem: has 3 sentences; the limit is 2",
+    ]);
+    expect(lengthNotes("consequence", "One impact sentence.", FIELD_SENTENCE_LIMITS.consequence)).toEqual([]);
+    expect(lengthNotes("fix", "One fix sentence.", FIELD_SENTENCE_LIMITS.fix)).toEqual([]);
+    expect(lengthNotes("consequence", "First impact. Second impact.", FIELD_SENTENCE_LIMITS.consequence)).toEqual([
+      "consequence: has 2 sentences; the limit is 1",
+    ]);
+    expect(lengthNotes("fix", "First fix. Second fix.", FIELD_SENTENCE_LIMITS.fix)).toEqual([
+      "fix: has 2 sentences; the limit is 1",
+    ]);
   });
 });

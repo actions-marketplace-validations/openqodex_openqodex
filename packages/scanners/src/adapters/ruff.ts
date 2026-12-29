@@ -11,7 +11,7 @@
 // For a file in a Django, FastAPI or Airflow project (detect.ts reads the
 // project's pyproject.toml, requirements files or Pipfile), ruff's own DJ,
 // FAST or AIR rules are added with --extend-select, on top of the repo's
-// own selection. Measured with ruff 0.8.4: a selection on the command line
+// own selection. Measured with ruff 0.17.3: a selection on the command line
 // comes after the repo's config, so its `ignore` does not take these
 // families off again; `# noqa`, per-file-ignores and review.disabled_rules
 // do.
@@ -30,7 +30,7 @@ import type {
   ScannerSeverity as StaticFindingSeverity,
   StaticFinding,
 } from "@openqodex/core";
-import { describeFailure, execTool, runInChunks, stderrTail } from "../exec.js";
+import { execTool, OutputLimitError, runInChunks, stderrTail, throwIfFailed } from "../exec.js";
 import { safeFileArgs } from "../safe-args.js";
 import type { RepoFacts } from "../detect.js";
 import type { Adapter } from "./index.js";
@@ -89,7 +89,7 @@ export async function runRuff(args: {
 
   // --no-fix and --no-fix-only: report only, never rewrite the working
   // tree (a repo config with `fix-only = true` applies fixes even under
-  // --no-fix; checked against ruff 0.8.4). --no-cache:
+  // --no-fix; checked against ruff 0.17.3). --no-cache:
   // ruff otherwise writes .ruff_cache into the project. --output-format
   // json: the stable machine shape. We let Ruff honor the repo's own
   // pyproject/ruff.toml when present (near-zero config), but pass the
@@ -112,25 +112,29 @@ export async function runRuff(args: {
   // limit; the findings of every run are merged.
   const groups = ruffGroups(pyFiles, args.facts);
   const tool = args.tool;
+  const completed: StaticFinding[] = [];
+  // One group's file over the output limit does not stop the groups after it.
+  const tooLong: string[] = [];
   try {
-    const findings: StaticFinding[] = [];
     for (const [families, files] of groups) {
-      findings.push(
-        ...(await runInChunks("ruff", files, RUFF_TIMEOUT_MS, async (chunk, left) => {
-          const stdout = await execRuff(tool, cliArgs(chunk, families), args.repoDir, left);
-          try {
-            return parseRuffJson(stdout);
-          } catch (err) {
-            const message = err instanceof Error ? err.message : String(err);
-            throw new Error(`parse: ${message.slice(0, 200)}`);
-          }
-        })),
-      );
+      await runInChunks("ruff", files, RUFF_TIMEOUT_MS, async (chunk, left) => {
+        const stdout = await execRuff(tool, cliArgs(chunk, families), args.repoDir, left);
+        try {
+          return parseRuffJson(stdout);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          throw new Error(`parse: ${message.slice(0, 200)}`);
+        }
+      }, completed).catch((err: unknown) => {
+        if (!(err instanceof OutputLimitError)) throw err;
+        tooLong.push(err.message);
+      });
     }
-    return { findings, error: null };
+    if (tooLong.length > 0) throw new Error(tooLong.join("; "));
+    return { findings: completed, error: null };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    return { findings: [], error: message.slice(0, 300) };
+    return { findings: completed, error: message, failed: true };
   }
 }
 
@@ -143,8 +147,7 @@ async function execRuff(tool: ResolvedTool, cliArgs: string[], cwd: string, time
   });
   // Ruff exit codes: 0 = no violations, 1 = violations found, 2 =
   // error (bad config / args). We want stdout for both 0 and 1.
-  const failed = describeFailure("ruff", result, RUFF_TIMEOUT_MS);
-  if (failed) throw new Error(failed);
+  throwIfFailed("ruff", result, RUFF_TIMEOUT_MS);
   if (result.exitCode !== null && result.exitCode >= 2) {
     throw new Error(`ruff exit ${result.exitCode}: ${stderrTail(result)}`);
   }
@@ -178,8 +181,9 @@ export function parseRuffJson(json: string): StaticFinding[] {
     const filePath = typeof raw.filename === "string" ? raw.filename : "";
     const lineStart = numberOrZero(raw.location?.row);
     const lineEnd = Math.max(lineStart, numberOrZero(raw.end_location?.row) || lineStart);
-    // Some diagnostics (e.g. a syntax error) report a null code.
-    const code = typeof raw.code === "string" && raw.code ? raw.code : "ruff";
+    // Some diagnostics (e.g. a syntax error) report a null code (ruff 0.8) or
+    // the code "invalid-syntax" (ruff 0.17). Both get the rule id "ruff".
+    const code = typeof raw.code === "string" && raw.code && raw.code !== "invalid-syntax" ? raw.code : "ruff";
     const message = typeof raw.message === "string" ? raw.message : "";
     if (!filePath || lineStart <= 0) continue;
     out.push({

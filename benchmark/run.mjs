@@ -10,7 +10,9 @@
 //                          [--reviewers claude[,codex]|control] [--concurrency 1]
 //                          [--timeout 900] [--out <folder>] [--resume]
 //                          [--add-repeats <n>] [--change <RC-id>]
-//                          [--model <id>] [--web off|on] [--dry-run]
+//                          [--model <id>] [--web off|on] [--intent off|on] [--dry-run]
+//                          [--stages one-step|staged|auto]
+//                          [--reviewer-effort low|medium|high|xhigh|max]
 //                          [--draft] [--allow-retired] [--allow-missing-scanners]
 //   node benchmark/run.mjs --reviewers model:<deployment>|model:scripted
 //                          --max-usd <n> --max-minutes <n> --review-max-usd <n>
@@ -22,11 +24,12 @@
 //                          [--check-identical] [--scanner-config <file>]
 //                          [--allow-missing-scanners] [--timeout 120]
 //                          [--out <folder>] [--dry-run] [--draft]
-//   either mode also takes --suite planted|conventions|aacr|clean|martian|greptile [--split dev]
+//   either mode also takes --suite planted|conventions|doc-drift|aacr|clean|martian|greptile [--split dev]
 //                          [--release <comparison> --split test --package local]
 //                          [--subset <name>|all] [--cases <suite>/<name>,...]
 //                          [--package local|npm:<version>|file:<path.tgz>]
-//   a review run also takes --smoke
+//   a review run also takes --smoke, and --wave <id> (required unless every
+//                          reviewer is model:scripted or it is a dry run)
 //   node benchmark/run.mjs --materialise-only [--suite <suite>] [--split dev|test]
 //                          [--subset <name>] [--cases a,b] [--out <folder>]
 //                          [--reviewers <the run's reviewers> | --mode scan]
@@ -58,8 +61,10 @@
 // request cases); for a real suite (aacr, clean), without --cases, every usable
 // case on the development side of its split file runs, or the subset that
 // --subset names there (dev-smoke, dev-laptop). The test split is held out
-// and refused outside an accepted comparison release (lib/suites.mjs
-// selectCases). The manifest records suite, split, splitHash and subset.
+// and refused outside a release: an accepted comparison's local build, or
+// the published package of the release, --package npm:<release>, which the
+// registry confirms again (lib/suites.mjs selectCases). The manifest
+// records suite, split, splitHash and subset.
 // A real suite's development cases run in scan mode and with laptop or
 // model reviewers, scored against the same saved truth.
 //
@@ -173,7 +178,15 @@
 //    pass --max-usd by the reviews already running, and its manifest says
 //    so (ended.how "budget", limitKind "forecast", spentUsd). Hard caps that
 //    hold every model call before it is sent are lib/budget.mjs's, for the
-//    model reviewers and the judge.
+//    model reviewers and the judge. On top of the run's own caps, a review
+//    run that pays a model (any reviewer but model:scripted) names its wave
+//    with --wave and reserves its ceiling in the wave journal
+//    (lib/wave.mjs) before it spends: the run's --max-usd room, never its
+//    estimate, and a ceiling above the wave's room is refused before
+//    anything is spent, the dry run too. --allow-over never passes the
+//    wave cap. At its end it settles with what its ledger says it spent
+//    (the larger of that and the forecast, marked estimated, when a
+//    reviewer reported no cost).
 // 12. A review outlives the script after Ctrl-C: running reviews are
 //    stopped, saved as stopped attempts, and the run says why it stopped.
 // 13. Parallel reviews slow each other, which reads as a slower build: the
@@ -207,7 +220,9 @@
 //    scannersComplete false and each missing scanner, and the run is never
 //    accepted.
 // 19. The reviewer reads the cases' truth on the web (every case and its
-//    discussion is public): web access is off unless --web on is given.
+//    discussion is public): web access is off unless --web on is given, and
+//    --web on is refused for every suite of pull request cases, whose own
+//    pages hold the comments the review is scored on.
 // 20. A run's reviews are compared under different loop changes: --change
 //    records the reviewer-loop change id the run measures, and a resume
 //    with another is refused.
@@ -286,45 +301,54 @@
 //    suite's held-out cases first, reads no truth and runs no review.
 // 35. A board's run names no board revision: the manifest's `board` names
 //    the board, its repository and the commit boards.json pins.
+// 36. A number tuned on its cases is read as a score: a suite whose split
+//    has exposure on record (greptile, martian) takes --purpose tune, score
+//    or diagnostic. selectCases refuses a tune run on any score case, a
+//    score run on any tune case, and --change under any purpose but tune,
+//    before any case is read; the manifest records the purpose, and a
+//    release run's held-out access is logged in the index's access log.
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { cpus, homedir, totalmem, tmpdir, platform, arch, release } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { execFileSync } from "node:child_process";
-import { pathToFileURL } from "node:url";
-import { benchRoot, casesRoot, buildCase, caseHash, caseIdFromHash, generatedValue, git, listCases, loadRunLock, lockPath, lockRefusals, readCase, repoRoot, snapshotCases } from "./lib/cases.mjs";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { benchRoot, casesRoot, buildCase, caseHash, caseIdFromHash, checkoutDirty, generatedValue, git, listCases, loadRunLock, lockPath, lockRefusals, readCase, repoRoot, snapshotCases } from "./lib/cases.mjs";
 import { estimateRun, loadPrices, manifestBudget, readLedger, runBudget, startRefusals } from "./lib/budget.mjs";
 import { externalOf, toolchainOf } from "./lib/external.mjs";
-import { haltRules, rateLimitRetry, smokeCap } from "./lib/halts.mjs";
+import { haltRules, reasonClass, resumeWaitMs, retryOnce, smokeCap } from "./lib/halts.mjs";
 import { comparePasses } from "./lib/identical.mjs";
 import { heldOutAccessPath } from "./lib/index.mjs";
 import { controlCaseData, controlEnv, controlSample, probeControl } from "./lib/claude-control.mjs";
 import { materialiseOnly } from "./lib/materialise-only.mjs";
-import { parsePackageSpec, preparePackage } from "./lib/package.mjs";
-import { probeReviewer, BLOCKED } from "./lib/reviewers.mjs";
-import { attemptDir, bundleHash, CLAUDE_MODEL_FROM, claudeRunModels, executeRun, failureOf, jobState, laptopInvocation, planJobs, preflightRefusals, provenanceProblems, resumeProblems, runManifest, saveSampleRow, sampleRecord, savedSampleRows, scannerPreflight, scanSampleRecord } from "./lib/runner.mjs";
+import { npmRegistryAnswer, npmRelease, npmReleaseRecord, PACKAGE_NAME, parsePackageSpec, preparePackage, REGISTRY } from "./lib/package.mjs";
+import { laptopMetered, probeReviewer, BLOCKED } from "./lib/reviewers.mjs";
+import { attemptDir, attemptIntentFile, bundleHash, CLAUDE_MODEL_FROM, claudeRunModels, executeRun, failureOf, jobState, laptopInvocation, planJobs, preflightRefusals, provenanceProblems, resumeProblems, runManifest, saveSampleRow, sampleRecord, savedSampleRows, scannerPreflight, scanSampleRecord } from "./lib/runner.mjs";
 import { SCAN_CONFIG, SCAN_RULES_VERSION } from "./lib/scan-score.mjs";
 import { createModelReviewer, isModelReviewer, makeWorkRoot, recordServed, resolveModelReviewer, SCRIPTED, serverAttempt } from "./lib/server-review.mjs";
 import { DEFAULT_SCRIPT } from "./lib/scripted-model.mjs";
-import { SUITES, materialise, selectCases, specCopy, truthOf } from "./lib/suites.mjs";
+import { SUITES, martianSeenDiagnosticCases, materialise, selectCases, specCopy, truthOf } from "./lib/suites.mjs";
+import { BOARD_REPEATS } from "./lib/noise.mjs";
+import { openWave, reserve, settle, waveState } from "./lib/wave.mjs";
 import { renderScan, saveScore } from "./score.mjs";
 
 // Authored suites use the same base/change folders. Only the published corpus has a frozen lock.
 const AUTHORED_SUITES = {
   planted: { root: casesRoot, lock: lockPath, conventions: false },
   conventions: { root: join(benchRoot, "suites/conventions"), lock: null, conventions: true },
+  "doc-drift": { root: join(benchRoot, "suites/doc-drift"), lock: null, conventions: false },
 };
 
-const USAGE = "usage: node benchmark/run.mjs --max-usd <n> --max-minutes <n> [--max-tokens <n>] [--max-reviews <n>] [--allow-over] [--repeat 3] [--cases a,b] [--graph off,on] [--reviewers claude[,codex]] [--concurrency 1] [--timeout 900] [--out <folder>] [--resume] [--add-repeats <n>] [--change <RC-id>] [--model <id>] [--web off|on] [--dry-run] [--draft] [--allow-retired] [--allow-missing-scanners]\n       node benchmark/run.mjs --reviewers model:<deployment>|model:scripted --max-usd <n> --max-minutes <n> --review-max-usd <n> [--cases a,b | <suite>/<name>,...] [--model-effort <level>] [--max-output-tokens <n>] [--model-script <file>] [--install-root <dir>/tools] [--concurrency 2] [--timeout <s>] [--repeat 3] [--out <folder>] [--resume] [--dry-run] [--allow-missing-scanners]\n       node benchmark/run.mjs --mode scan [--cases a,b] [--repeat 1] [--check-identical] [--scanner-config <file>] [--allow-missing-scanners] [--timeout 120] [--out <folder>] [--dry-run] [--draft] [--allow-retired]\n       either mode: [--suite planted|conventions|aacr|clean] [--split dev] [--subset <name>|all] [--cases <suite>/<name>,...] [--package local|npm:<version>|file:<path.tgz>]; a review run: [--smoke]\n       node benchmark/run.mjs --materialise-only [--suite <suite>] [--split dev|test] [--subset <name>] [--cases a,b] [--reviewers <names> | --mode scan] [--out <folder>]";
+const USAGE = "usage: node benchmark/run.mjs --max-usd <n> --max-minutes <n> [--max-tokens <n>] [--max-reviews <n>] [--allow-over] [--repeat 3] [--cases a,b] [--graph off,on] [--reviewers claude[,codex]] [--concurrency 1] [--timeout 900] [--out <folder>] [--resume] [--add-repeats <n>] [--change <RC-id>] [--model <id>] [--web off|on] [--intent off|on] [--stages one-step|staged|auto] [--reviewer-effort low|medium|high|xhigh|max] [--dry-run] [--draft] [--allow-retired] [--allow-missing-scanners]\n       node benchmark/run.mjs --reviewers model:<deployment>|model:scripted --max-usd <n> --max-minutes <n> --review-max-usd <n> [--cases a,b | <suite>/<name>,...] [--model-effort <level>] [--max-output-tokens <n>] [--model-script <file>] [--install-root <dir>/tools] [--concurrency 2] [--timeout <s>] [--repeat 3] [--out <folder>] [--resume] [--dry-run] [--allow-missing-scanners]\n       node benchmark/run.mjs --mode scan [--cases a,b] [--repeat 1] [--check-identical] [--scanner-config <file>] [--allow-missing-scanners] [--timeout 120] [--out <folder>] [--dry-run] [--draft] [--allow-retired]\n       either mode: [--suite planted|conventions|doc-drift|aacr|clean|martian|greptile] [--split dev] [--subset <name>|all] [--cases <suite>/<name>,...] [--purpose tune|score|diagnostic] [--package local|npm:<version>|file:<path.tgz>]; a review run: [--smoke]\n       node benchmark/run.mjs --materialise-only [--suite <suite>] [--split dev|test] [--subset <name>] [--cases a,b] [--purpose tune|score|diagnostic] [--reviewers <names> | --mode scan] [--out <folder>]\n       a review run that pays a model (any reviewer but model:scripted) names its wave: --wave <id> (node benchmark/lib/wave.mjs --wave-new <id>)";
 
 // Flags only a review run reads, flags only a scanner-only run reads, and
 // flags only a model reviewer reads.
-const REVIEW_ONLY = ["--reviewers", "--graph", "--web", "--model", "--resume", "--max-usd", "--max-minutes", "--max-tokens", "--max-reviews", "--review-max-usd", "--add-repeats", "--change", "--allow-over", "--model-effort", "--max-output-tokens", "--model-script", "--install-root", "--smoke"];
+const REVIEW_ONLY = ["--reviewers", "--graph", "--web", "--intent", "--stages", "--reviewer-effort", "--model", "--resume", "--max-usd", "--max-minutes", "--max-tokens", "--max-reviews", "--review-max-usd", "--add-repeats", "--change", "--allow-over", "--model-effort", "--max-output-tokens", "--model-script", "--install-root", "--smoke", "--wave"];
 const SCAN_ONLY = ["--scanner-config", "--check-identical"];
 const MODEL_ONLY = ["--model-effort", "--max-output-tokens", "--model-script", "--install-root"];
 // The flags --materialise-only reads: which cases, in which shape, and where the proof goes.
-const MATERIALISE_FLAGS = ["--materialise-only", "--mode", "--suite", "--split", "--subset", "--cases", "--reviewers", "--out", "--draft", "--allow-retired", "--cli"];
+const MATERIALISE_FLAGS = ["--materialise-only", "--mode", "--suite", "--split", "--subset", "--cases", "--reviewers", "--out", "--draft", "--allow-retired", "--cli", "--purpose", "--seen-diagnostic"];
 // The most reviews a smoke run makes per configuration (P4-10's smoke: 5 pull requests per configuration).
 const SMOKE_MAX_REVIEWS = 5;
 
@@ -339,7 +363,7 @@ const positive = (flag, value, whole = false) => {
 };
 
 function parseArgs(argv) {
-  const o = { mode: "review", suite: null, split: null, subset: null, repeat: null, repeatGiven: false, cases: null, graph: null, reviewers: ["claude"], concurrency: null, timeout: null, out: null, resume: false, addRepeats: null, change: null, model: null, web: "off", dryRun: false, allowMore: false, draft: false, allowRetired: false, allowMissingScanners: false, allowOver: false, maxUsd: null, maxMinutes: null, maxTokens: null, maxReviews: null, reviewMaxUsd: null, scannerConfig: null, checkIdentical: false, modelEffort: undefined, maxOutputTokens: 32000, modelScript: DEFAULT_SCRIPT, installRoot: null, package: "local", smoke: false, materialiseOnly: false, cli: join(repoRoot, "packages/cli/dist/bin.js") };
+  const o = { mode: "review", suite: null, split: null, subset: null, purpose: null, seenDiagnostic: false, repeat: null, repeatGiven: false, cases: null, graph: null, reviewers: ["claude"], concurrency: null, timeout: null, out: null, resume: false, addRepeats: null, change: null, model: null, web: "off", intent: "off", stages: null, reviewerEffort: null, dryRun: false, allowMore: false, draft: false, allowRetired: false, allowMissingScanners: false, allowOver: false, maxUsd: null, maxMinutes: null, maxTokens: null, maxReviews: null, reviewMaxUsd: null, scannerConfig: null, checkIdentical: false, modelEffort: undefined, maxOutputTokens: 32000, modelScript: DEFAULT_SCRIPT, installRoot: null, package: "local", smoke: false, materialiseOnly: false, cli: join(repoRoot, "packages/cli/dist/bin.js") };
   const given = new Set();
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -351,9 +375,12 @@ function parseArgs(argv) {
     };
     if (a === "--mode") o.mode = next();
     else if (a === "--release") o.release = next();
+    else if (a === "--wave") o.wave = next();
     else if (a === "--suite") o.suite = next();
     else if (a === "--split") o.split = next();
     else if (a === "--subset") o.subset = next();
+    else if (a === "--purpose") o.purpose = next();
+    else if (a === "--seen-diagnostic") o.seenDiagnostic = true;
     else if (a === "--scanner-config") o.scannerConfig = resolve(next());
     else if (a === "--check-identical") o.checkIdentical = true;
     else if (a === "--repeat") {
@@ -380,6 +407,9 @@ function parseArgs(argv) {
     else if (a === "--model-script") o.modelScript = resolve(next());
     else if (a === "--install-root") o.installRoot = resolve(next());
     else if (a === "--web") o.web = next();
+    else if (a === "--intent") o.intent = next();
+    else if (a === "--stages") o.stages = next();
+    else if (a === "--reviewer-effort") o.reviewerEffort = next();
     else if (a === "--cli") o.cli = resolve(next());
     else if (a === "--resume") o.resume = true;
     else if (a === "--dry-run") o.dryRun = true;
@@ -406,8 +436,19 @@ function parseArgs(argv) {
   const named = [...new Set(real.map((r) => r.slice(0, r.indexOf("/"))))];
   if (named.length > 1) throw new Error(`--cases names cases of ${named.join(" and ")}; one run reviews one suite`);
   if (o.suite !== null && named.length === 1 && named[0] !== o.suite) throw new Error(`--cases names cases of ${named[0]}, and --suite names ${o.suite}`);
-  o.suite ??= named[0] ?? "planted";
-  if (!AUTHORED_SUITES[o.suite] && !SUITES[o.suite]) throw new Error(`--suite takes planted, conventions or ${Object.keys(SUITES).join(", ")}, not ${o.suite}`);
+  o.suite ??= named[0] ?? (o.seenDiagnostic ? "martian" : "planted");
+  if (!AUTHORED_SUITES[o.suite] && !SUITES[o.suite]) throw new Error(`--suite takes ${Object.keys(AUTHORED_SUITES).join(", ")} or ${Object.keys(SUITES).join(", ")}, not ${o.suite}`);
+  if (o.seenDiagnostic) {
+    if (o.suite !== "martian") throw new Error(`--seen-diagnostic is for the martian suite only, not ${o.suite}`);
+    if (o.release) throw new Error("--seen-diagnostic is a diagnostic on exposed Martian cases and takes no --release");
+    if (o.smoke) throw new Error("--seen-diagnostic cannot be combined with --smoke");
+    if (o.subset !== null) throw new Error("--seen-diagnostic selects only the committed exposed Martian cases and takes no --subset");
+    if (o.split !== null && o.split !== "test") throw new Error(`--seen-diagnostic reads exposed Martian cases on the test split, not ${o.split}`);
+    if (o.purpose !== null && o.purpose !== "diagnostic") throw new Error(`--seen-diagnostic requires --purpose diagnostic, not ${o.purpose}`);
+    if (o.change !== null) throw new Error("--seen-diagnostic takes no --change");
+    o.split = "test";
+    o.purpose = "diagnostic";
+  }
   o.real = !AUTHORED_SUITES[o.suite];
   // Authored cases live directly under the suite root. Resolve the suite
   // first, then remove its qualifier before validating or snapshotting names.
@@ -419,7 +460,7 @@ function parseArgs(argv) {
   if (!o.real && o.subset !== null) throw new Error(`--subset ${o.subset}: the planted suite has no subsets`);
   if (o.materialiseOnly) return materialiseArgs(o, given, real);
   if (o.smoke && o.split === "test") throw new Error("--smoke runs development cases only: the test split is held out, and no held-out case runs before a release");
-  if (o.split === "test" && !o.release) throw new Error(`the ${o.suite} test split is held out: no held-out case runs before a release; use --release with an accepted comparison`);
+  if (o.split === "test" && !o.release && !o.seenDiagnostic) throw new Error(`the ${o.suite} test split is held out: no held-out case runs before a release; use --release with an accepted comparison`);
   if (o.smoke && o.addRepeats !== null) throw new Error("--add-repeats grows a run into a measurement, and a smoke run is never one: it stays at most 5 reviews per configuration");
   o.split ??= "dev";
   // --subset all is the whole split, which a run with no subset names.
@@ -431,7 +472,31 @@ function parseArgs(argv) {
   // The server profile always builds the code graph.
   o.graph ??= o.control ? ["off"] : server ? ["on"] : ["off", "on"];
   if (o.control && (o.graph.some((g) => g !== "off") || o.web !== "off")) throw new Error("the control reviewer uses no OpenQodex graph or web tools: use --graph off --web off");
-  if (o.release && (o.smoke || o.draft || o.package !== "local" || o.split !== "test" || !o.real)) throw new Error("--release requires a comparison's local build and a real suite's test split, without --smoke or --draft");
+  // --intent on: the OpenQodex arm gets the case's title and body as the
+  // control does (runner.mjs caseIntent), through --intent-file.
+  if (o.intent !== "on" && o.intent !== "off") throw new Error(`--intent takes on or off, not ${o.intent}`);
+  if (o.intent === "on" && (o.control || server)) throw new Error("--intent on is for OpenQodex reviews on the laptop: the control always gets the case's title and body, and a model reviewer takes no command line flag");
+  // --stages: the review mode of every OpenQodex review in the run, passed
+  // to openqodex review as it is. Left out, each case's review.stages
+  // decides, as in the runs before the flag.
+  if (o.stages !== null && !["one-step", "staged", "auto"].includes(o.stages)) throw new Error(`--stages takes one-step, staged or auto, not ${o.stages}`);
+  if (o.stages !== null && (o.control || server)) throw new Error("--stages is for OpenQodex reviews on the laptop: the control has no review mode, and a model reviewer takes no command line flag");
+  const REVIEWER_EFFORTS = {
+    claude: ["low", "medium", "high", "xhigh", "max"],
+    codex: ["low", "medium", "high", "xhigh"],
+  };
+  if (o.reviewerEffort !== null && (o.control || server)) throw new Error("--reviewer-effort is for OpenQodex reviews on the laptop: the control takes no effort flag, and a model reviewer uses --model-effort");
+  if (o.reviewerEffort !== null) {
+    for (const r of o.reviewers) {
+      const allowed = REVIEWER_EFFORTS[r] ?? ["low", "medium", "high", "xhigh"];
+      if (!allowed.includes(o.reviewerEffort)) throw new Error(`--reviewer-effort takes ${allowed.join(", ")} for ${r}, not ${o.reviewerEffort}`);
+    }
+  }
+  if (o.release && (o.smoke || o.draft || (o.package !== "local" && !o.package.startsWith("npm:")) || o.split !== "test" || !o.real)) throw new Error("--release requires a comparison's local build or a published npm package and a real suite's test split, without --smoke or --draft");
+  // The Greptile judge checks the run's build against the comparison's local
+  // build (lib/comparison.mjs validateRunManifest); an npm package has none.
+  if (o.release && o.package.startsWith("npm:") && SUITES[o.suite]?.board === "greptile") throw new Error("--release with an npm package runs only where its judge reads an npm build: the Greptile judge reads a comparison's local build, so use --package local");
+  if (o.release && !scan && SUITES[o.suite]?.board && o.repeat < BOARD_REPEATS) throw new Error(`--repeat ${o.repeat}: a release review run of a board suite attaches with ${BOARD_REPEATS} repeats (the comparison record's pin), so a run of fewer is refused before it spends`);
   // Model reviews wait on the endpoint, not this machine, so two run at once.
   o.concurrency ??= server ? 2 : 1;
   const wrong = (scan ? REVIEW_ONLY : SCAN_ONLY).filter((f) => given.has(f));
@@ -458,11 +523,18 @@ function parseArgs(argv) {
   if (o.graph.some((g) => g !== "off" && g !== "on")) throw new Error("--graph takes off, on or off,on");
   if (o.reviewers.some((r) => r !== "claude" && r !== "codex" && r !== "control" && !isModelReviewer(r))) throw new Error("--reviewers takes claude, codex, control, or model reviewers (model:<deployment>, model:scripted)");
   if (o.web !== "on" && o.web !== "off") throw new Error("--web takes on or off");
+  // Every suite that is not authored here holds public pull requests (failure 19).
+  if (o.web === "on" && o.real) throw new Error(`--web on: the ${o.suite} cases are public pull requests, so the reviewer could open the answers it is scored on; run them with --web off`);
   if (o.model !== null && o.reviewers.includes("codex")) {
     throw new Error("--model cannot be used with Codex: the Codex reviewer runs with --ignore-user-config and takes no model setting; run without --model, and the run records the model Codex names in its own output");
   }
   const all = listCases(AUTHORED_SUITES[o.suite]?.root);
   for (const c of o.real ? [] : (o.cases ?? [])) if (!all.includes(c)) throw new Error(`no case ${c}; cases: ${all.join(", ")}`);
+  // The wave this run spends from (lib/wave.mjs): every reviewer but the
+  // scripted model pays a model; a scan and a dry run spend nothing.
+  o.paid = !scan && o.reviewers.some((r) => r !== SCRIPTED);
+  if (o.paid && !o.dryRun && !o.wave) throw new Error("--wave <id> is required: a review run that pays a model reserves its forecast in the wave's journal before it spends (node benchmark/lib/wave.mjs --wave-new <id> starts one)");
+  if (o.wave) o.waveJournal = openWave(o.wave);
   return o;
 }
 
@@ -510,8 +582,8 @@ function modelChecks(o, given, models) {
 // now from the pinned files, saved as the run's spec copy with the accepted
 // comments only (failure 30, lib/suites.mjs specCopy). Exits 2 on a
 // refusal, leaving no temp folder.
-function realCases(o, { build, packageRecord, out } = {}) {
-  const tempRoot = mkdtempSync(join(tmpdir(), "oq-bench-run-"));
+function realCases(o, { build, packageRecord, out, registryAnswer } = {}) {
+  const tempRoot = makeTempRoot();
   const refuse = (lines) => {
     rmSync(tempRoot, { recursive: true, force: true });
     console.error("The run cannot start:");
@@ -520,7 +592,7 @@ function realCases(o, { build, packageRecord, out } = {}) {
   };
   let picked = [];
   try {
-    picked = selectCases({ suite: o.suite, split: o.split, subset: o.subset, refs: o.realRefs, release: o.release ?? null, build, packageRecord, runId: out ? basename(out) : null, by: gitUserName() });
+    picked = selectCases({ suite: o.suite, split: o.split, subset: o.subset, refs: o.realRefs, release: o.release ?? null, build, packageRecord, runId: out ? basename(out) : null, by: gitUserName(), purpose: o.purpose, change: o.change, registryAnswer, seenDiagnostic: o.seenDiagnostic });
   } catch (error) {
     refuse(error.message.split("\n"));
   }
@@ -553,7 +625,7 @@ function lockedCases(o) {
     process.exit(2);
   }
   const cases = o.cases ?? listCases(authored.root).filter((c) => lock?.cases[c]?.retired !== true);
-  const tempRoot = mkdtempSync(join(tmpdir(), "oq-bench-run-"));
+  const tempRoot = makeTempRoot();
   const refuse = (lines) => {
     rmSync(tempRoot, { recursive: true, force: true });
     console.error("The run cannot start:");
@@ -601,17 +673,20 @@ function buildInfo(cli) {
 }
 
 // A package build as a run's build record (failure 31): no commit, its
-// version as the short name, and the hash of the bundle it holds.
-function packageBuild(pkg) {
+// version as the short name, the harness checkout commit and dirty state,
+// and the hash of the bundle it holds.
+export function packageBuild(pkg, { root = repoRoot } = {}) {
   let cliVersion = null;
   try {
     cliVersion = execFileSync(process.execPath, [pkg.cli, "--version"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
   } catch {
     cliVersion = null;
   }
+  const harness = git(root, "rev-parse", "HEAD").trim();
+  const harnessDirty = checkoutDirty(root);
   return {
     problems: [],
-    build: { package: pkg.record.spec, commit: null, short: `v${pkg.record.version}`, tree: null, commitTree: null, dirty: null, bundleHash: bundleHash(pkg.dir), builtAt: null, builtWithNode: null, cli: `${pkg.record.name}@${pkg.record.version}/dist/bin.js`, cliVersion },
+    build: { package: pkg.record.spec, commit: null, short: `v${pkg.record.version}`, tree: null, commitTree: null, dirty: null, bundleHash: bundleHash(pkg.dir), builtAt: null, builtWithNode: null, cli: `${pkg.record.name}@${pkg.record.version}/dist/bin.js`, cliVersion, harness, harnessDirty },
   };
 }
 
@@ -622,12 +697,35 @@ async function prepareRunBuild(o, date) {
   try { pkg = await preparePackage(o.package); }
   catch (error) { throw new Error(`--package ${o.package}: ${error.message}`); }
   if (pkg) o.cli = pkg.cli;
-  const controlBuild = o.control && !o.release ? { problems: [], build: { commit: git(repoRoot, "rev-parse", "HEAD").trim(), short: git(repoRoot, "rev-parse", "--short=7", "HEAD").trim(), bundleHash: null, cliVersion: null, dirty: git(repoRoot, "status", "--porcelain").trim() !== "" } } : null;
+  const pkgRecord = pkg ? (({ files, ...rest }) => ({ ...rest, fileCount: Object.keys(files).length }))(pkg.record) : null;
+  // A release run on the published package checks its record, then asks the
+  // npm registry for its release again, before any code of the package runs
+  // (packageBuild asks its CLI for --version). lib/suites.mjs selectCases
+  // checks the answer again before any held-out case is read
+  // (lib/package.mjs npmRelease).
+  let registryAnswer = null;
+  if (o.release && pkgRecord?.spec.startsWith("npm:")) {
+    npmReleaseRecord(o.release, pkgRecord);
+    try { registryAnswer = await npmRegistryAnswer(o.release); }
+    catch (error) { throw new Error(`refused: the npm registry (${REGISTRY}) could not confirm ${PACKAGE_NAME}@${o.release}: ${error.message.split("\n")[0]}`); }
+    npmRelease(o.release, pkgRecord, registryAnswer);
+  }
+  const controlBuild = o.control && !o.release ? { problems: [], build: { commit: git(repoRoot, "rev-parse", "HEAD").trim(), short: git(repoRoot, "rev-parse", "--short=7", "HEAD").trim(), bundleHash: null, cliVersion: null, dirty: checkoutDirty(repoRoot) } } : null;
   const { problems, build } = controlBuild ?? (pkg ? packageBuild(pkg) : buildInfo(o.cli));
   if (problems.length > 0) throw new Error(problems.join("\n"));
-  const packageRecord = pkg ? (({ files, ...rest }) => ({ ...rest, fileCount: Object.keys(files).length }))(pkg.record) : { spec: "local", commit: build.commit, dirty: build.dirty };
+  const packageRecord = pkgRecord ?? { spec: "local", commit: build.commit, dirty: build.dirty };
   const out = o.out ?? join(benchRoot, "results", o.mode === "scan" ? `${date}-${build.short}-${o.suite}-scan-laptop` : o.control ? `${date}-${build.short}-control` : o.path === "server" ? `${date}-${build.short}-${o.suite}-review-server` : `${date}-${build.short}`);
-  return { pkg, build, packageRecord, out };
+  // One folder holds one run: of one harness commit and one package. Refused
+  // here, before case selection logs an access line under the run's id that
+  // names a second one, which publish-run.mjs would then refuse for good.
+  const resumes = o.resume || o.addRepeats !== null;
+  if (!resumes && ["samples", "manifest.json"].some((f) => existsSync(join(out, f)))) throw new Error(`${out} already holds a run (a manifest or samples); pass --resume to finish it, or --out for a new folder`);
+  const earlier = resumes ? readJson(join(out, "manifest.json")) : null;
+  const started = earlier?.build?.harness ?? null;
+  const startedWith = earlier?.package?.spec ?? earlier?.build?.package ?? null;
+  if (startedWith !== null && startedWith !== packageRecord.spec) throw new Error(`${out} was started with ${startedWith}, not ${packageRecord.spec}; name the same --package to resume it`);
+  if (started !== null && started !== build.harness) throw new Error(`${out} was started by the harness commit ${started}; check out that commit, and name the same --package, to resume it`);
+  return { pkg, build, packageRecord, out, registryAnswer };
 }
 
 // The board a real suite's cases come from, at the commit boards.json pins (failure 35).
@@ -663,6 +761,54 @@ function filesUnder(dir) {
 }
 
 const children = new Set();
+
+// The run's temp roots (oq-bench-run-*), each removed on every way out:
+// success, a refusal, an exception and SIGTERM or Ctrl-C (issue 237). The
+// exit hook first stops any child still running and waits for it to end, so
+// no child writes into a root after it is removed. Before the run installs
+// its own handlers (halt, which stops the children and lets the run end), a
+// signal ends the run at once through the same hook. SIGKILL cannot be
+// caught: a run killed that way leaves its root, so whoever starts run.mjs
+// and may kill it gives it a TMPDIR of its own and removes that
+// (benchmark/test/loop.test.mjs).
+const tempRoots = new Set();
+function makeTempRoot() {
+  const dir = mkdtempSync(join(tmpdir(), "oq-bench-run-"));
+  tempRoots.add(dir);
+  return dir;
+}
+const isCliEntry = () => Boolean(process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url));
+if (isCliEntry()) {
+  process.on("exit", () => {
+    for (const c of children) {
+      try {
+        process.kill(-c.pid, "SIGKILL");
+      } catch {
+        // gone already
+      }
+    }
+    // At most five seconds in all: a group whose leader is not yet reaped
+    // can still answer on Linux, and its processes are already killed.
+    const pause = new Int32Array(new SharedArrayBuffer(4));
+    const until = Date.now() + 5000;
+    for (const c of children) {
+      while (Date.now() < until) {
+        try {
+          process.kill(-c.pid, 0);
+        } catch {
+          break;
+        }
+        Atomics.wait(pause, 0, 0, 20);
+      }
+    }
+    for (const dir of tempRoots) rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+  });
+  for (const [signal, code] of [["SIGTERM", 143], ["SIGINT", 130]]) {
+    process.on(signal, () => {
+      if (process.listenerCount(signal) === 1) process.exit(code);
+    });
+  }
+}
 
 function runCli(cli, args, env, cwd, timeoutMs, graceMs = 120_000, invocation = null) {
   return new Promise((done) => {
@@ -739,7 +885,7 @@ function runHome(tempRoot) {
 // own home, no update check, no colour, and none of the caller's git
 // variables.
 function cliEnv(home) {
-  const env = { ...process.env, OPENQODEX_AUTO_UPDATE: "0", NO_COLOR: "1", OPENQODEX_HOME: home };
+  const env = { ...process.env, OPENQODEX_AUTO_UPDATE: "0", OPENQODEX_TELEMETRY: "0", NO_COLOR: "1", OPENQODEX_HOME: home };
   for (const k of Object.keys(env)) if (k.startsWith("GIT_") || k === "FORCE_COLOR") delete env[k];
   return env;
 }
@@ -852,12 +998,15 @@ async function scanMain(o, { cases, snap, hashes, tempRoot, build, leave, real, 
   const settings = {
     runId,
     mode: "scan",
-    ...(o.release ? { release: o.release, buildLabel: `local build ${build.commit}` } : {}),
+    ...(o.release ? { release: o.release, buildLabel: packageRecord.spec === "local" ? `local build ${build.commit}` : `npm ${packageRecord.name}@${packageRecord.version}` } : {}),
     path: "laptop",
     suite: o.suite,
     split: o.split,
     splitHash: real?.splitHash ?? null,
     subset: o.subset,
+    // Why the run reads its cases: tune, score or diagnostic (failure 36).
+    ...(o.purpose !== null ? { purpose: o.purpose } : {}),
+    ...(o.seenDiagnostic ? { seenDiagnostic: true } : {}),
     board,
     package: packageRecord,
     build,
@@ -984,7 +1133,7 @@ async function scanMain(o, { cases, snap, hashes, tempRoot, build, leave, real, 
   console.log(`Score: ${folders.map((f) => shown(join(f, "score.json"))).join(" and ")}`);
   // As on the review path: a real suite's case copies are removed once the
   // scan ends; a planted case's laptop repositories are kept to look at.
-  if (real) rmSync(tempRoot, { recursive: true, force: true });
+  if (!real) tempRoots.delete(tempRoot);
   if (!o.checkIdentical) process.exit(0);
   const cmp = comparePasses(folders[0], folders[1]);
   const record = { version: 1, runId, identical: cmp.identical, cause: cmp.cause, inputs: cmp.inputs, differences: cmp.differences, passes: folders.map((f, i) => ({ folder: basename(f), elapsedMin: ends[i].elapsedMin })) };
@@ -1027,7 +1176,7 @@ function materialiseMain(o) {
   let casesDir;
   if (o.real) {
     try {
-      cases = selectCases({ suite: o.suite, split: o.split, subset: o.subset, refs: o.realRefs, heldOut: true });
+      cases = selectCases({ suite: o.suite, split: o.split, subset: o.subset, refs: o.realRefs, heldOut: !o.seenDiagnostic, purpose: o.purpose, seenDiagnostic: o.seenDiagnostic });
     } catch (error) {
       refuse(error.message.split("\n"));
     }
@@ -1050,7 +1199,7 @@ function materialiseMain(o) {
   clean();
   const { version, purpose, ...rest } = doc;
   mkdirSync(out, { recursive: true });
-  writeFileSync(join(out, "proof.json"), `${JSON.stringify({ version, purpose, suite: o.suite, split: o.split, subset: o.subset, ...rest }, null, 2)}\n`);
+  writeFileSync(join(out, "proof.json"), `${JSON.stringify({ version, purpose, ...(o.purpose !== null ? { runPurpose: o.purpose } : {}), suite: o.suite, split: o.split, subset: o.subset, ...rest }, null, 2)}\n`);
   console.log(`${doc.proved} of ${doc.cases.length} cases proved${doc.heldOut > 0 ? `; ${doc.heldOut} held-out cases logged in ${relative(repoRoot, heldOutAccessPath())} first` : ""}. Proof: ${join(out, "proof.json")}`);
   process.exit(doc.failed === 0 ? 0 : 1);
 }
@@ -1088,7 +1237,10 @@ async function main() {
   const suite = o.suite;
   const server = o.path === "server";
   // Every exit before the reviews start leaves no copy behind.
+  // A wave reservation this run holds, settled on every exit but a kill.
+  let settleWave = null;
   const leave = (code) => {
+    settleWave?.();
     rmSync(tempRoot, { recursive: true, force: true });
     process.exit(code);
   };
@@ -1154,7 +1306,7 @@ async function main() {
   if (o.web === "on") console.log("Web access is on: the reviewer may read each case and its discussion online.");
 
   // The environment every review, probe and doctor run gets.
-  const env = { ...process.env, OPENQODEX_AUTO_UPDATE: "0", NO_COLOR: "1" };
+  const env = { ...process.env, OPENQODEX_AUTO_UPDATE: "0", OPENQODEX_TELEMETRY: "0", NO_COLOR: "1" };
   for (const k of Object.keys(env)) if (k.startsWith("GIT_") || k === "FORCE_COLOR") delete env[k];
   if (o.model) env.ANTHROPIC_MODEL = o.model;
 
@@ -1184,7 +1336,7 @@ async function main() {
   const caps = { maxUsd: o.maxUsd, reviewMaxUsd: o.reviewMaxUsd };
   const forecast = { maxMinutes: o.maxMinutes, maxTokens: o.maxTokens, maxReviews: o.maxReviews };
   const estimate = estimateRun({ jobs: todo, suite, path: o.path, concurrency: o.concurrency });
-  const spentBefore = readLedger(out).spentUsd;
+  const { spentUsd: spentBefore, launched: launchedBefore } = readLedger(out);
   const usd = (n) => `$${n.toFixed(2)}`;
   console.log(`Estimate: ${usd(estimate.usd)} for ${estimate.reviews - estimate.unpriced} reviews${estimate.unpriced > 0 ? ` (${estimate.unpriced} more ${server ? "with no measured cost yet" : "report tokens, not dollars"})` : ""}, about ${Math.ceil(estimate.minutes)} minutes; from ${[...new Set(Object.values(estimate.perConfig).map((p) => p.from))].join(" and ")}.`);
   if (server) console.log(`Budget: --max-usd ${usd(o.maxUsd)}${spentBefore > 0 ? ` (${usd(spentBefore)} spent already)` : ""}, --review-max-usd ${usd(o.reviewMaxUsd)}, --max-minutes ${o.maxMinutes}${o.maxReviews ? `, --max-reviews ${o.maxReviews}` : ""}. These are hard caps: each model review holds --review-max-usd against --max-usd before it starts, and each call reserves its worst case before it is sent.`);
@@ -1216,9 +1368,46 @@ async function main() {
     for (const r of refusals) console.error(`- ${r}`);
     leave(2);
   }
+  // The wave cap, after the run's own caps and --allow-over, and above them
+  // (lib/wave.mjs): the run reserves its hard ceiling, the room --max-usd
+  // leaves it, never its estimate, since it may spend up to that ceiling;
+  // it settles what it really spent. A run whose reviewers bill nothing per call
+  // (Claude Code on the subscription, Codex on a ChatGPT login) reserves 0
+  // and settles its reported dollars as not metered; a model reviewer
+  // always bills, and a run with any billed reviewer counts as billed.
+  const waveMetered = o.shape === "server" || o.reviewers.filter((r) => r !== SCRIPTED).some((r) => laptopMetered(r, env));
+  const waveForecast = !waveMetered ? 0 : Math.max(0, o.maxUsd - spentBefore);
+  const waveId = basename(out);
+  if (o.waveJournal) {
+    const s = waveState(o.waveJournal);
+    console.log(`Wave ${o.wave}: ${usd(s.settledUsd)} settled (metered), ${usd(s.unmeteredUsd)} reported but not metered, and ${usd(s.reservedUsd)} reserved of its ${usd(s.cap)} cap; this run reserves ${usd(waveForecast)}${!waveMetered ? " (its reviewers bill nothing per call, so its dollars are recorded as not metered)" : " (its --max-usd room, the most it may spend)"}.`);
+    // Refused before anything is spent, the dry run too: the run's ceiling
+    // must fit in the room the wave has left.
+    if (Math.round(waveForecast * 1e9) > Math.round(s.roomUsd * 1e9)) {
+      console.error(`The run cannot start: the wave ${o.wave} has ${usd(s.roomUsd)} of room left of its ${usd(s.cap)} cap, and this run may spend up to ${usd(waveForecast)} (its --max-usd room). Lower --max-usd to ${usd(s.roomUsd + spentBefore)} or less, or start a new wave with node benchmark/lib/wave.mjs --wave-new <id>. Nothing was spent.`);
+      leave(2);
+    }
+  }
   if (o.dryRun) {
     for (const j of todo) console.log(`  ${j.case} ${j.config} #${j.repeat}`);
     leave(0);
+  }
+  let waveUnpriced = 0;
+  if (o.waveJournal) {
+    try {
+      reserve(o.waveJournal, { id: waveId, path: process.env.OPENQODEX_WAVE_PATH === "loop" ? "loop" : "run", forecastUsd: waveForecast, metered: waveMetered });
+    } catch (error) {
+      console.error(`The run cannot start: ${error.message}`);
+      leave(2);
+    }
+    // What the run's ledger says this invocation spent; when a reviewer
+    // reported no cost, the larger of that and the forecast, estimated.
+    settleWave = () => {
+      settleWave = null;
+      const spent = Math.max(0, readLedger(out).spentUsd - spentBefore);
+      if (waveUnpriced > 0) settle(o.waveJournal, waveId, Math.max(spent, waveForecast), { estimated: true, metered: waveMetered });
+      else settle(o.waveJournal, waveId, spent, { metered: waveMetered });
+    };
   }
 
   // The reviewers, before anything is spent (failure 3), with the model each
@@ -1237,18 +1426,21 @@ async function main() {
       leave(2);
     }
     const claude = name === "claude" || name === "control";
-    reviewers[name] = { name, version: p.version, model: claude ? null : p.model, ...(claude ? { requestedModel: o.model } : {}), modelFrom: claude ? CLAUDE_MODEL_FROM : "the model line of the header Codex prints" };
+    reviewers[name] = { name, version: p.version, model: claude ? null : p.model, ...(claude ? { requestedModel: o.model } : {}), ...(o.reviewerEffort !== null ? { settings: { effort: o.reviewerEffort } } : {}), modelFrom: claude ? CLAUDE_MODEL_FROM : "the model line of the header Codex prints" };
     console.log(`Reviewer ${name} ${p.version}, model ${JSON.stringify(p.model)}`);
   }
 
   const settings = {
     runId: basename(out),
     mode: "review",
-    ...(o.release ? { release: o.release, buildLabel: `local build ${build.commit}` } : {}),
+    ...(o.release ? { release: o.release, buildLabel: packageRecord.spec === "local" ? `local build ${build.commit}` : `npm ${packageRecord.name}@${packageRecord.version}` } : {}),
     suite,
     split: o.split,
     splitHash: real?.splitHash ?? null,
     subset: o.subset,
+    // Why the run reads its cases: tune, score or diagnostic (failure 36).
+    ...(o.purpose !== null ? { purpose: o.purpose } : {}),
+    ...(o.seenDiagnostic ? { seenDiagnostic: true } : {}),
     path: o.path,
     // A smoke run checks the runner and is never indexed (failure 33).
     smoke: o.smoke,
@@ -1261,7 +1453,7 @@ async function main() {
     review: server
       ? { web: "off", timeoutSeconds: o.timeout, profile: "server", installRoot: hideHome(installRoot), flags: "reviewChange in the server profile: a workDir per review, the budget from the run's ledger, scanners preinstalled, tools { web: false, shell: false }" }
       : o.control ? { web: "off", timeoutSeconds: o.timeout, native: true, command: laptopInvocation({ job: { reviewer: "control" }, maxUsd: o.maxUsd }) }
-      : { web: o.web, timeoutSeconds: o.timeout, reportDir: true, flags: "review --report-dir <sample>/report --reviewer <name> --reviewer-web <on|off> --timeout <s> [--no-graph]" },
+      : { web: o.web, timeoutSeconds: o.timeout, reportDir: true, intent: o.intent, ...(o.stages !== null ? { stages: o.stages } : {}), ...(o.reviewerEffort !== null ? { effort: o.reviewerEffort } : {}), flags: "review --report-dir <sample>/report --reviewer <name> --reviewer-web <on|off> --timeout <s> [--no-graph] [--intent-file <the case's title and body>] [--reviewer-effort <level>]" },
     cases: o.cases,
     // The frozen ids (planted/<name>@<hash8>) that scores and the index key by.
     caseIds,
@@ -1285,6 +1477,16 @@ async function main() {
   // differs from the run's; adding repeats changes only the repeats.
   const checkResume = (earlier) => {
     const differ = resumeProblems(earlier, o.addRepeats !== null ? { ...settings, repeat: earlier.repeat } : settings);
+    if (o.seenDiagnostic || earlier.seenDiagnostic) {
+      try {
+        const seen = martianSeenDiagnosticCases();
+        for (const id of earlier.caseIds ?? []) {
+          if (!seen.ids.has(id)) differ.push(`case ${id}: unexposed or outside the committed exposed Martian set`);
+        }
+      } catch (error) {
+        differ.push(error.message);
+      }
+    }
     for (const c of o.cases) {
       const copy = join(out, "cases", `${c}.json`);
       if (existsSync(copy) && readFileSync(copy, "utf8") !== readFileSync(specFile(c), "utf8")) differ.push(`case ${c}: its spec differs from the copy the run saved`);
@@ -1320,7 +1522,7 @@ async function main() {
   const priced = estimate.reviews - estimate.unpriced;
   // A smoke run's cap on reviewer invocations, retries and earlier attempts included (failure 33).
   const cap = o.smoke ? smokeCap(SMOKE_MAX_REVIEWS, { rows: readRows(out) }) : null;
-  const rules = server ? haltRules({ maxUsd: o.maxUsd, toRun: todo.length, estimatePerReview: priced > 0 ? estimate.usd / priced : null, servedBefore: servedByConfig(out), spentBefore }) : null;
+  const rules = server ? haltRules({ maxUsd: o.maxUsd, toRun: todo.length, estimatePerReview: priced > 0 ? estimate.usd / priced : null, servedBefore: servedByConfig(out), spentBefore, maxReviews: o.maxReviews, launchedBefore }) : null;
 
   // Each saved file is checked for a generated secret and, for a model
   // endpoint, its key or base URL (failure 27), and on the server path,
@@ -1372,33 +1574,58 @@ async function main() {
     return { rec, ownUsd: meter.spentUsd ?? 0 };
   };
 
-  // A model job (failure 32): its attempt, and when the provider rate
-  // limited it (a 429 that is not a quota or billing refusal), one more
-  // after a bounded wait, in its next attempt folder with a meter of its
+  // A model job (failure 32): its attempt, and after a transport failure or
+  // rate limit, one shared retry, after a bounded wait for a rate limit,
+  // in its next attempt folder with a meter of its
   // own; then the halt rules, once per job, with what its attempts spent.
   // A smoke run counts every attempt against its cap (failure 33).
-  const modelJob = async (job, k, ticket) => {
+  const modelJob = async (job, k, ticket, retriesUsed) => {
     let meter = ticket;
     let attemptNo = k;
     let ownUsd = 0;
+    let first = null;
+    let savedAt = 0;
+    // A crash can leave rows.jsonl behind, so read the saved attempt itself.
+    for (let n = k - 1; n >= 1; n--) {
+      const sample = join(attemptDir(out, job, n), "sample.json");
+      if (existsSync(sample)) {
+        first = JSON.parse(readFileSync(sample, "utf8"));
+        savedAt = statSync(sample).mtimeMs;
+        break;
+      }
+    }
     try {
-      for (let retries = 0; ; retries++) {
-        const capped = cap?.take(job.config, { retry: retries > 0 });
+      // A resumed rate-limit retry keeps the provider's wait, less the time
+      // already gone since the attempt was saved.
+      const owed = first === null ? 0 : resumeWaitMs(first, retriesUsed, savedAt);
+      if (owed > 0) {
+        console.log(`  ${job.case} ${job.config} #${job.repeat}: ${reasonClass(first.failure)} saved ${Math.round((Date.now() - savedAt) / 1000)} s ago; waiting ${Math.round(owed / 1000)} s more, then once more`);
+        const until = Date.now() + owed;
+        while (stop === null && Date.now() < until) await new Promise((wake) => setTimeout(wake, Math.min(500, until - Date.now())));
+        if (stop !== null) return;
+      }
+      for (let retries = retriesUsed; ;) {
+        const capped = cap?.take(job.config, { retry: first !== null || retries > 0 });
         if (capped) return halt(capped.why, capped.rule);
         const done = await serverJob(job, attemptNo, meter);
         ownUsd += done.ownUsd;
-        const again = stop === null ? rateLimitRetry(done.rec, retries) : null;
+        // Live and resumed retries use the same allowance from saved samples.
+        retries = jobState(out, job).retriesUsed;
+        const same = first !== null && done.rec.status !== "complete" && reasonClass(first.failure) === reasonClass(done.rec.failure);
+        const again = stop === null && !same ? retryOnce(done.rec, retries) : null;
         const next = again ? budget.openReview(job) : null;
         if (next?.ok) {
-          console.log(`  ${job.case} ${job.config} #${job.repeat}: rate limited; waiting ${again.waitMs / 1000} s, then once more`);
+          console.log(`  ${job.case} ${job.config} #${job.repeat}: ${reasonClass(done.rec.failure)}; waiting ${again.waitMs / 1000} s, then once more`);
           const until = Date.now() + again.waitMs;
           while (stop === null && Date.now() < until) await new Promise((wake) => setTimeout(wake, Math.min(500, until - Date.now())));
           meter = next.review;
           if (stop !== null) return;
           attemptNo = jobState(out, job).next;
+          first = done.rec;
           continue;
         }
         const h = rules.after(done.rec, { ownUsd, reservedUsd: budget.summary().reservedUsd });
+        if (same) halt(`${job.case} ${job.config} #${job.repeat}: the same reason twice (${reasonClass(done.rec.failure)}): attempt ${first.attempt}: ${first.failure}; attempt ${done.rec.attempt}: ${done.rec.failure}`, "same-reason-twice");
         if (h) halt(`${job.case} ${job.config} #${job.repeat}: ${h.why}`, h.rule);
         return;
       }
@@ -1416,7 +1643,9 @@ async function main() {
     const reportDir = join(dir, "report");
     mkdirSync(dir, { recursive: true });
     const caseData = o.control ? controlCaseData(repo, readJson(specFile(job.case))) : undefined;
-    const invocation = laptopInvocation({ cli: o.cli, repo, reportDir, job, web: o.web, timeout: o.timeout, maxUsd: Math.max(0, o.maxUsd - budget.summary().spentUsd) / o.concurrency, caseData, instructionsRef: AUTHORED_SUITES[suite]?.conventions ? base : undefined, configPath: AUTHORED_SUITES[suite]?.conventions ? join(repo, ".openqodex/config.yaml") : undefined });
+    // --intent on: the case's title and body in a file beside the repository, outside it.
+    const intentFile = attemptIntentFile({ intent: o.intent, spec: o.intent === "on" ? readJson(specFile(job.case)) : null, caseDir });
+    const invocation = laptopInvocation({ cli: o.cli, repo, reportDir, job, web: o.web, timeout: o.timeout, maxUsd: Math.max(0, o.maxUsd - budget.summary().spentUsd) / o.concurrency, caseData, instructionsRef: AUTHORED_SUITES[suite]?.conventions ? base : undefined, configPath: AUTHORED_SUITES[suite]?.conventions ? join(repo, ".openqodex/config.yaml") : undefined, intentFile, stages: o.stages ?? undefined, effort: o.reviewerEffort ?? undefined });
     const startedAt = new Date().toISOString();
     let result;
     try {
@@ -1440,6 +1669,7 @@ async function main() {
     saveSampleRow(out, attemptDir(out, job, k), rec);
     const tokens = Number.isInteger(rec.usage?.input_tokens) && Number.isInteger(rec.usage?.output_tokens) ? rec.usage.input_tokens + rec.usage.output_tokens : null;
     budget.recordReview({ jobId: job.jobId, usd: typeof rec.usage?.cost_usd === "number" ? rec.usage.cost_usd : null, tokens, wallMs: rec.wallMs });
+    if (typeof rec.usage?.cost_usd !== "number") waveUnpriced++;
     const cost = rec.usage?.cost_usd;
     console.log(`  ${job.case} ${job.config} #${job.repeat}${k > 1 ? ` attempt ${k}` : ""}: ${rec.status}, ${rec.findings ?? "no"} findings, ${(rec.wallMs / 1000).toFixed(0)} s${typeof cost === "number" ? `, $${cost.toFixed(2)}` : ""}${rec.failure ? ` (${rec.failure.slice(0, 160)})` : ""}`);
     checkSaved(dir);
@@ -1450,12 +1680,12 @@ async function main() {
   // One job's reviews: its next free attempt (a first attempt that started
   // and never saved is kept, and the work goes to the next folder), and one
   // more after a reviewer failure. A model review's ticket is its meter,
-  // which holds its cap; it gets one more attempt only when rate limited
+  // which holds its cap; transport failures and rate limits share one retry
   // (modelJob).
-  const runJob = async (job, k, ticket) => {
+  const runJob = async (job, k, ticket, retriesUsed) => {
     if (server) {
       try {
-        await modelJob(job, k, ticket);
+        await modelJob(job, k, ticket, retriesUsed);
       } catch (error) {
         halt(`${job.case} ${job.config} #${job.repeat}: the benchmark itself failed: ${error.message}`, "benchmark-failed");
       }
@@ -1527,13 +1757,14 @@ async function main() {
   // removed once the review ends, so those runs keep no temp folder; a
   // planted case's laptop repositories are kept to look at.
   if (workRoot) rmSync(workRoot, { recursive: true, force: true });
-  if (server || real) rmSync(tempRoot, { recursive: true, force: true });
+  if (!server && !real) tempRoots.delete(tempRoot);
   const finished = ended.reviewsWithAnAttempt;
   const spent = typeof ended.spentUsd === "number" ? `; $${ended.spentUsd.toFixed(2)} spent` : "";
   if (ended.how === "finished") console.log(`Done: ${finished} reviews saved in ${shown(out)}${spent}`);
   else console.log(`Stopped${ended.how === "budget" ? " by the budget" : ended.halt ? ` by the halt rule ${ended.halt.rule}` : ""} after ${finished} of ${jobs.length} reviews${spent}: ${ended.why}${ended.how === "budget" ? `. Resume with --resume and a larger limit to finish it; until then it is not a full run.` : ended.halt && ended.halt.rule !== "signal" ? ". Every finished review is saved; look at the cause, then --resume runs the rest." : ""}`);
   console.log(`Score it: node benchmark/score.mjs ${shown(out)}`);
+  settleWave?.();
   process.exit(ended.how === "finished" ? 0 : 1);
 }
 
-await main();
+if (isCliEntry()) await main();

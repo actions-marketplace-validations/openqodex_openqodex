@@ -1,4 +1,4 @@
-// ShellCheck adapter (shell script lint). Runs `shellcheck -f json
+// ShellCheck adapter (shell script lint). Runs `shellcheck --norc -f json
 // <files>` against the changed shell scripts in the working tree and
 // normalizes the vendor JSON into StaticFinding[]. Catches the
 // dangerous shell footguns: unquoted expansions (word-splitting /
@@ -20,7 +20,7 @@ import type {
   ScannerSeverity as StaticFindingSeverity,
   StaticFinding,
 } from "@openqodex/core";
-import { describeFailure, execTool, runInChunks, stderrTail } from "../exec.js";
+import { execTool, runInChunks, stderrTail, throwIfFailed } from "../exec.js";
 import { safeFileArgs } from "../safe-args.js";
 import type { RepoFacts } from "../detect.js";
 import type { Adapter } from "./index.js";
@@ -49,14 +49,18 @@ export async function runShellcheck(args: {
   if (scripts.length === 0) return { findings: [], error: null };
   if (!args.tool) return { findings: [], error: "not installed" };
 
+  // --norc: never load an untrusted .shellcheckrc from the repository, which
+  // could set external-sources=true and source-path=/ to read arbitrary files
+  // on the host.
   // -f json gives the array form (not json1's wrapped object);
   // --severity=style emits every level so our mapping decides what
   // matters, not shellcheck.
-  const cliArgs = (files: string[]): string[] => ["-f", "json", "--severity=style", "--", ...files];
+  const cliArgs = (files: string[]): string[] => ["--norc", "-f", "json", "--severity=style", "--", ...files];
 
   // One process per chunk of files, so a whole-repo file list stays under
   // the argument limit; the findings of every chunk are merged.
   const tool = args.tool;
+  const completed: StaticFinding[] = [];
   try {
     const findings = await runInChunks("shellcheck", scripts, SHELLCHECK_TIMEOUT_MS, async (chunk, left) => {
       const stdout = await execShellcheck(tool, cliArgs(chunk), args.repoDir, left);
@@ -66,11 +70,11 @@ export async function runShellcheck(args: {
         const message = err instanceof Error ? err.message : String(err);
         throw new Error(`parse: ${message.slice(0, 200)}`);
       }
-    });
+    }, completed);
     return { findings, error: null };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    return { findings: [], error: message.slice(0, 300) };
+    return { findings: completed, error: message, failed: true };
   }
 }
 
@@ -84,8 +88,7 @@ async function execShellcheck(tool: ResolvedTool, cliArgs: string[], cwd: string
   // ShellCheck exit codes: 0 = clean, 1 = findings present, 2 =
   // bad invocation / file not found, 3/4 = other usage errors.
   // We want stdout for both 0 and 1.
-  const failed = describeFailure("shellcheck", result, SHELLCHECK_TIMEOUT_MS);
-  if (failed) throw new Error(failed);
+  throwIfFailed("shellcheck", result, SHELLCHECK_TIMEOUT_MS);
   if (result.exitCode !== null && result.exitCode >= 2) {
     throw new Error(`shellcheck exit ${result.exitCode}: ${stderrTail(result)}`);
   }

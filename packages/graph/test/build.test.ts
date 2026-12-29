@@ -23,8 +23,9 @@ import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { getChange } from "@openqodex/core";
 import { buildGraph, detectImpact, openStore, renderImpactBlock } from "../src/index.js";
+import { declaredPlain } from "../src/build.js";
 import { at, callSites, commitAll, makeHome, makeRepo, symbol, writeFiles } from "./helpers.js";
-import { cpuMs, expectLinear } from "../src/test-timing.js";
+import { cpuMs, expectLinear, growthTests } from "../src/test-timing.js";
 import { removeTempDirs } from "../../../tests/temp-dirs.mjs";
 
 afterAll(removeTempDirs);
@@ -104,20 +105,70 @@ describe("budget", () => {
     expect(block).toMatch(/\nThe graph is partial: the 0\.001 s budget ran out/);
   });
 
-  it("reads 20,000 nested blocks in time that grows with the depth, leaving calls past the depth bound unresolved (10)", async () => {
-    const n = 20_000;
-    const nested = (depth: number) => repo({ "deep.ts": `export function f() {}\n${"{ f(); ".repeat(depth)}${"}".repeat(depth)}\n` });
-    const root = nested(n);
-    const g = await buildGraph({ repoRoot: root, store: null, budgetMs: 60_000 });
+  const n = 20_000;
+  const nested = (depth: number) => repo({ "deep.ts": `export function f() {}\n${"{ f(); ".repeat(depth)}${"}".repeat(depth)}\n` });
+  it("reads 20,000 nested blocks, leaving calls past the depth bound unresolved (10)", async () => {
+    const g = await buildGraph({ repoRoot: nested(n), store: null, budgetMs: 60_000 });
     const bound = g.edges.reduce((k, e) => k + e.sites.length, 0);
     expect(bound).toBeGreaterThan(0);
     expect(bound).toBeLessThan(n);
     expect(bound + g.status.unresolvedSites).toBe(n);
-    const quarter = nested(n / 4);
-    const small = await cpuMs(() => buildGraph({ repoRoot: quarter, store: null, budgetMs: 60_000 }));
-    const large = await cpuMs(() => buildGraph({ repoRoot: root, store: null, budgetMs: 60_000 }));
-    expectLinear("a build of 5,000 and of 20,000 nested blocks", small, large);
   }, 120_000);
+
+  growthTests("in time that grows with the depth", () => {
+    it("reads 20,000 nested blocks in time that grows with the depth (10)", async () => {
+      const quarter = nested(n / 4);
+      const root = nested(n);
+      const small = await cpuMs(() => buildGraph({ repoRoot: quarter, store: null, budgetMs: 60_000 }));
+      const large = await cpuMs(() => buildGraph({ repoRoot: root, store: null, budgetMs: 60_000 }));
+      expectLinear("a build of 5,000 and of 20,000 nested blocks", small, large);
+    }, 120_000);
+  });
+
+  // Every name read once fetched the node above it, which tree-sitter finds
+  // by a walk down from the root: a file of nested reads took time that grew
+  // with the square of its depth (issue 418).
+  const nestedReads = (depth: number) => repo({ "reads.ts": `export const v = 1;\n${"{ v; ".repeat(depth)}${"}".repeat(depth)}\n` });
+  growthTests("in time that grows with the depth of its name reads", () => {
+    it("reads 20,000 nested name reads in time that grows with the depth (418)", async () => {
+      const quarter = nestedReads(n / 4);
+      const root = nestedReads(n);
+      // Each build read the file whole: a parse cut by its time limit lists
+      // the file as not read, and a time that measures nothing.
+      const read = (at: string) => async () => expect((await buildGraph({ repoRoot: at, store: null, budgetMs: 60_000 })).status.notRead).toEqual([]);
+      const small = await cpuMs(read(quarter));
+      const large = await cpuMs(read(root));
+      expectLinear("a build of 5,000 and of 20,000 nested name reads", small, large);
+    }, 120_000);
+  });
+
+  // Every timer given one callback once read the whole file again to prove
+  // the callback a function: a file of many timers took time that grew
+  // with its square.
+  const timers = (count: number) => repo({ "timers.ts": `const tick = () => {};\nexport function f() {}\n${"setTimeout(tick, 1);\n".repeat(count)}` });
+  growthTests("in time that grows with the timers", () => {
+    it("reads 16,000 timers given one callback in time that grows with the count", async () => {
+      const quarter = timers(4_000);
+      const root = timers(16_000);
+      const small = await cpuMs(() => buildGraph({ repoRoot: quarter, store: null, budgetMs: 60_000 }));
+      const large = await cpuMs(() => buildGraph({ repoRoot: root, store: null, budgetMs: 60_000 }));
+      expectLinear("a build of 4,000 and of 16,000 timers given one callback", small, large);
+    }, 120_000);
+  });
+
+  it("starts no declaration file's parse once the build's budget is spent", async () => {
+    const files: [string, string][] = [["env.d.ts", "declare const V: string;\n"]];
+    expect(await declaredPlain(files, Number.POSITIVE_INFINITY)).toEqual({ declared: [{ file: "env.d.ts", names: ["V"] }], notRead: 0 });
+    expect(await declaredPlain(files, performance.now() - 1)).toEqual({ declared: [], notRead: 1 });
+  });
+
+  it("counts a declaration file whose parse the deadline cut as not read", async () => {
+    const text = Array.from({ length: 50_000 }, (_, i) => `declare const V${i}: string;`).join("\n");
+    // Time 0 for the checks before the parse starts, then past the deadline, so the parse is cut.
+    let calls = 0;
+    const now = () => (++calls <= 3 ? 0 : 1_000_000);
+    expect(await declaredPlain([["env.d.ts", text]], 100, 50, undefined, now)).toEqual({ declared: [], notRead: 1 });
+  });
 
   it("caps the number of parses and parses the changed files first", async () => {
     const files: Record<string, string> = {};
@@ -147,7 +198,8 @@ describe("cache", () => {
     const first = await buildGraph({ repoRoot: root, store });
     expect(first.status.parses).toBe(3);
 
-    const warm = await buildGraph({ repoRoot: root, store });
+    // Forced fresh on an unchanged tree: an unforced build would load the kept index, not the facts.
+    const warm = await buildGraph({ repoRoot: root, store, mode: "fresh" });
     expect(warm.status.parses).toBe(0);
     expect(warm.status.cacheHits).toBe(3);
     expect(callSites(warm, symbol(warm, "a.py", "a"))).toEqual(["c.py:4"]);
@@ -159,7 +211,7 @@ describe("cache", () => {
 
     // Every facts file corrupt: each one the build needs is parsed again and rewritten.
     for (const f of factsFiles(root)) writeFileSync(f, "{not json");
-    const repaired = await buildGraph({ repoRoot: root, store });
+    const repaired = await buildGraph({ repoRoot: root, store, mode: "fresh" });
     expect(repaired.status.parses).toBe(3);
     expect(callSites(repaired, symbol(repaired, "a.py", "a"))).toEqual(["c.py:5"]);
     expect(factsFiles(root).filter((f) => { try { JSON.parse(readFileSync(f, "utf8")); return true; } catch { return false; } })).toHaveLength(3);
@@ -196,7 +248,8 @@ describe("cache", () => {
   });
 
   // A blocked open would freeze this process, so the build runs in a child
-  // with a 20 second limit, from the built package.
+  // with a 20 second limit, from the built package. Forced fresh: the tree is
+  // unchanged, and an unforced build would load the kept index, not the facts.
   it("never blocks on a named pipe in place of a facts file", async () => {
     const root = repo(files);
     const store = await storeOf(root);
@@ -205,7 +258,7 @@ describe("cache", () => {
     unlinkSync(entry);
     execFileSync("mkfifo", [entry]);
     const built = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), "../dist/index.js")).href;
-    const script = `const { buildGraph, openStore } = await import(${JSON.stringify(built)}); const s = await openStore(${JSON.stringify(root)}, { home: ${JSON.stringify(home)} }); const g = await buildGraph({ repoRoot: ${JSON.stringify(root)}, store: s.ok ? s.store : null }); process.stdout.write(String(g.status.parses));`;
+    const script = `const { buildGraph, openStore } = await import(${JSON.stringify(built)}); const s = await openStore(${JSON.stringify(root)}, { home: ${JSON.stringify(home)} }); const g = await buildGraph({ repoRoot: ${JSON.stringify(root)}, store: s.ok ? s.store : null, mode: "fresh" }); process.stdout.write(String(g.status.parses));`;
     const child = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 20_000 });
     expect(child.status, child.stderr).toBe(0);
     expect(child.stdout).toBe("1");
@@ -244,5 +297,83 @@ describe("removed symbols", () => {
     expect(names.sort()).toEqual(["gone", "kept"]);
     const sites = impact.callers.flatMap((p) => p.edges[0].sites.map((s) => `${s.file}:${s.line}`)).sort();
     expect(sites).toEqual([at(files, "src/b.ts", "GONE"), at(files, "src/b.ts", "KEPT")].sort());
+  });
+});
+
+describe("scoped renderImpactBlock", () => {
+  it("scopes touched symbols, callers, and importers to the requested files with a one-line omitted count", async () => {
+    const root = repo({
+      "src/alpha.ts": "export function alphaFn(): number {\n  return 1;\n}\n",
+      "src/beta.ts": "export function betaFn(): number {\n  return 2;\n}\n",
+      "src/use-alpha.ts": 'import { alphaFn } from "./alpha.js";\nexport const a = () => alphaFn();\n',
+      "src/use-beta.ts": 'import { betaFn } from "./beta.js";\nexport const b = () => betaFn();\n',
+    });
+    commitAll(root);
+    writeFiles(root, {
+      "src/alpha.ts": "export function alphaFn(): number {\n  return 10;\n}\n",
+      "src/beta.ts": "export function betaFn(): number {\n  return 20;\n}\n",
+    });
+    const change = await getChange({ repoRoot: root, scope: { uncommitted: true }, exclude: [] });
+    const g = await buildGraph({ repoRoot: root, store: null, files: change.changedPaths, base: { sha: change.baseSha, files: change.files } });
+    const impact = detectImpact(g, change);
+
+    const full = renderImpactBlock(impact);
+    expect(full).toContain("`alphaFn`");
+    expect(full).toContain("`betaFn`");
+    expect(full).not.toContain("Scoped to these files");
+
+    const alphaOnly = renderImpactBlock(impact, { files: ["src/alpha.ts"] });
+    expect(alphaOnly).toContain("Scoped to these files (1 other changed file omitted).");
+    expect(alphaOnly).toContain("`alphaFn`");
+    expect(alphaOnly).toContain("src/use-alpha.ts");
+    expect(alphaOnly).not.toContain("`betaFn`");
+    expect(alphaOnly).not.toContain("src/use-beta.ts");
+
+    const docsOnly = renderImpactBlock(impact, { files: ["README.md"] });
+    expect(docsOnly).toContain("Scoped to these files (2 other changed files omitted).");
+    expect(docsOnly).not.toContain("`alphaFn`");
+    expect(docsOnly).not.toContain("`betaFn`");
+
+    // Partial graph status keeps the floor qualifier when scoped to a subset of files.
+    const partial = renderImpactBlock({ ...impact, status: "partial", unknown: { ...impact.unknown, floor: true } }, { files: ["src/alpha.ts"] });
+    expect(partial).toContain("a floor");
+  });
+
+  it("omits empty sections and zero-omitted cuts while preserving meaningful disclosures", async () => {
+    const root = repo({
+      "src/alpha.ts": "export function alphaFn(): number {\n  return 1;\n}\n",
+    });
+    commitAll(root);
+    writeFiles(root, {
+      "src/alpha.ts": "export function alphaFn(): number {\n  return 2;\n}\n",
+    });
+    const change = await getChange({ repoRoot: root, scope: { uncommitted: true }, exclude: [] });
+    const g = await buildGraph({ repoRoot: root, store: null, files: change.changedPaths, base: { sha: change.baseSha, files: change.files } });
+    const impact = detectImpact(g, change);
+    const block = renderImpactBlock({
+      ...impact,
+      callees: [{ seed: impact.touched[0]!, edges: [{ from: impact.touched[0]!, to: "missing-symbol-id", kind: "calls", sites: [] }] }],
+      cuts: [{ by: "second-hop", at: impact.touched[0]!, omitted: 0, exact: true, unit: "callers", note: "" }],
+      unknown: { ...impact.unknown, nearTotal: 2, causes: { dynamic: 0 }, near: [] },
+    });
+    expect(block).not.toContain("Called by the touched code:");
+    expect(block).not.toContain("The second hop left out 0");
+    expect(block).not.toContain("What the graph could not see:");
+    expect(block).toContain("No caller of the touched code was found in the graph.");
+
+    // When a hub absorbs all callers (callerRows empty, impact.callers non-empty),
+    // do not emit the contradictory "No caller..." line.
+    const hubBlock = renderImpactBlock({
+      ...impact,
+      callers: [
+        {
+          seed: impact.touched[0]!,
+          edges: [{ from: "caller-sym", to: impact.touched[0]!, kind: "calls", sites: [{ file: "src/use.ts", line: 1 }] }],
+        },
+      ],
+      hubs: [{ symbol: impact.touched[0]!, callers: 45, sites: 50, files: 12 }],
+    });
+    expect(hubBlock).not.toContain("No caller of the touched code was found in the graph.");
+    expect(hubBlock).toContain("is a hub:");
   });
 });

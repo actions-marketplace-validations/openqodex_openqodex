@@ -6,8 +6,9 @@
 //  1. A candidate with no disposition yields a passing or complete result.
 //  2. Scanner text (a rule id or a scanner name) in problem, consequence or
 //     fix is accepted, so it reaches the printed report.
-//  3. A sentence over 20 words, an em dash or a control character in a
-//     prose field is accepted.
+//  3. An em dash or a control character in a prose field is accepted; or a
+//     sentence over 20 words rejects the answer by itself, though it is
+//     listed beside a real error.
 //  4. A finding cited outside the change, or a dropped candidate cited on a
 //     line that does not exist, is accepted.
 //  5. A missing problem, consequence or fix field is accepted.
@@ -29,16 +30,16 @@
 //     starts on an unchanged line, ends past the end of the file, or spans
 //     far beyond its start (`line_number: 1, line_end: 999999`).
 // 15. An incomplete review throws away the findings that passed every check.
-// 14. A changed file the change could not map (past the coverage line cap)
-//     or could not put in the brief (past the diff budget) counts as read
-//     when the reviewer never read it: the run completes by omission.
+// 14. A large changed file whose coverage is kept as intervals, or one the
+//     brief could not carry (past the diff budget), counts as read when the
+//     reviewer never read it: the run completes by omission.
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { COVERAGE_MAX_LINES, DIFF_CAP_BYTES, getChange } from "./change.js";
-import { changedHunks, completionRecord, readCoverage } from "./completion.js";
+import { getChange } from "./change.js";
+import { changedHunks, completionRecord, singlePassCoverage } from "./completion.js";
 import type { TraceEntry } from "./completion.js";
 import { checkSubmission } from "./finalize.js";
 import { renderReview } from "./render/review.js";
@@ -121,9 +122,13 @@ describe("submission version 2", () => {
     expect(errorsOf(withFinding({ consequence: "Semgrep says anyone can read every row." })).join("\n")).toMatch(/consequence.*scanner name/);
     expect(errorsOf(withFinding({ fix: `Silence ${LINT_CANDIDATE.token} and move on.` })).join("\n")).toMatch(/fix/);
   });
-  it("3. rejects a sentence over 20 words, an em dash and a control character", () => {
+  it("3. rejects an em dash and a control character, accepts a sentence over 20 words and notes it beside a real error", () => {
     const long = "This sentence has far too many words in it because it keeps going on and on about the query that is built here.";
-    expect(errorsOf(withFinding({ problem: long })).join("\n")).toMatch(/problem: sentence 1 has 2\d words; the limit is 20/);
+    expect(check(withFinding({ problem: long })).ok).toBe(true);
+    const both = check(withFinding({ problem: long, fix: `Bind q ${EM} never format it.` }));
+    expect(both.ok ? [] : both.errors.join("\n")).toMatch(/fix.*em dash/);
+    expect(both.ok ? [] : both.errors.join("\n")).not.toMatch(/words/);
+    expect(both.ok ? [] : both.notes.join("\n")).toMatch(/problem: sentence 1 has 2\d words; the limit is 20/);
     expect(errorsOf(withFinding({ fix: `Bind q ${EM} never format it.` })).join("\n")).toMatch(/fix.*em dash/);
     expect(errorsOf(withFinding({ consequence: `Anyone can read${BEL} every row.` })).join("\n")).toMatch(/consequence.*control character/);
   });
@@ -169,11 +174,11 @@ describe("coverage from the trace", () => {
 
   it("8. counts a hunk outside the brief's diff as unread until a read covers it", () => {
     const change = makeChange();
-    const none = readCoverage({ change, briefFiles: new Set(["app/settings.py"]), trace: [] });
+    const none = singlePassCoverage({ change, diffFiles: new Set(["app/settings.py"]), trace: [] });
     expect(none.unread.map((h) => h.path)).toEqual(["app/search.py"]);
-    const partial = readCoverage({ change, briefFiles: new Set(["app/settings.py"]), trace: [read("app/search.py", 1, 14)] });
+    const partial = singlePassCoverage({ change, diffFiles: new Set(["app/settings.py"]), trace: [read("app/search.py", 1, 14)] });
     expect(partial.unread).toHaveLength(1);
-    const full = readCoverage({ change, briefFiles: new Set(["app/settings.py"]), trace: [read("app/search.py", 10, 20)] });
+    const full = singlePassCoverage({ change, diffFiles: new Set(["app/settings.py"]), trace: [read("app/search.py", 10, 20)] });
     expect(full.unread).toEqual([]);
     expect(full.files_read).toEqual(["app/search.py"]);
     expect(full.files_not_read).toEqual(["app/settings.py"]);
@@ -181,12 +186,12 @@ describe("coverage from the trace", () => {
   it("8. a deletion point is covered only by the diff in the brief, never by reading the new file", () => {
     const change = makeChange({ deletionPoints: new Map([["app/search.py", [{ after: 20, lines: 2, anchors: [20, 21] }]]]) });
     expect(changedHunks(change).some((h) => h.deletion)).toBe(true);
-    const c = readCoverage({ change, briefFiles: new Set(["app/settings.py"]), trace: [read("app/search.py", 1, 40)] });
+    const c = singlePassCoverage({ change, diffFiles: new Set(["app/settings.py"]), trace: [read("app/search.py", 1, 40)] });
     expect(c.unread).toEqual([{ path: "app/search.py", start: 20, end: 21, deletion: true }]);
   });
   it("8. a failed read covers nothing", () => {
     const change = makeChange();
-    const c = readCoverage({ change, briefFiles: new Set(["app/settings.py"]), trace: [{ ...read("app/search.py", 1, 40), ok: false }] });
+    const c = singlePassCoverage({ change, diffFiles: new Set(["app/settings.py"]), trace: [{ ...read("app/search.py", 1, 40), ok: false }] });
     expect(c.unread).toHaveLength(1);
   });
 });
@@ -211,35 +216,37 @@ describe("14. files the change could not map or brief", () => {
     return dir;
   };
 
-  it("a file past the coverage line cap stays unread until a read covers all of it", async () => {
+  it("a large file keeps coverage and stays unread until a read covers all of it", async () => {
     const dir = repo({ "README.md": "hello\n" });
-    const lines = COVERAGE_MAX_LINES + 1;
+    const lines = 500_001;
     writeFileSync(join(dir, "big.txt"), "x\n".repeat(lines));
     writeFileSync(join(dir, "small.py"), "x = 1\n");
-    const change = await getChange({ repoRoot: dir, scope: { uncommitted: true }, exclude: [] });
-    expect(change.notReviewed).toEqual(["big.txt"]);
+    const change = await getChange({ repoRoot: dir, scope: { uncommitted: true }, exclude: [], tempRoot: join(dir, ".openqodex/tmp") });
+    expect(change.uncovered).toEqual([]);
+    expect(change.coverage.get("big.txt")?.ranges()).toEqual([[1, 500_001]]);
     const lineCount = (path: string) => (path === "big.txt" ? lines : 1);
-    const none = readCoverage({ change, briefFiles: new Set(["small.py"]), trace: [], lineCount });
+    const none = singlePassCoverage({ change, diffFiles: new Set(["small.py"]), trace: [], lineCount });
     expect(none.unread.map((h) => h.path)).toEqual(["big.txt"]);
     const read: TraceEntry = { tool: "Read", path: "big.txt", inside: true, range: [1, lines], ok: true };
-    expect(readCoverage({ change, briefFiles: new Set(["small.py"]), trace: [read], lineCount }).unread).toEqual([]);
+    expect(singlePassCoverage({ change, diffFiles: new Set(["small.py"]), trace: [read], lineCount }).unread).toEqual([]);
   }, 60_000);
 
   it("a file past the diff budget still has its changed lines mapped, so a deletion no brief carried stays unread", async () => {
-    const lines = Math.ceil(DIFF_CAP_BYTES / 2) + 1;
-    const dir = repo({ "gone.txt": "x\n".repeat(lines), "keep.py": "a = 1\n" });
+    const lines = 63_000;
+    const dir = repo({ "gone.txt": `${"x".repeat(99)}\n`.repeat(lines), "keep.py": "a = 1\n" });
     writeFileSync(join(dir, "gone.txt"), "");
     writeFileSync(join(dir, "keep.py"), "a = 2\n");
-    const change = await getChange({ repoRoot: dir, scope: { uncommitted: true }, exclude: [] });
-    expect(change.notReviewed).toEqual(["gone.txt"]);
-    const c = readCoverage({ change, briefFiles: new Set(["keep.py"]), trace: [], lineCount: () => 1 });
+    const change = await getChange({ repoRoot: dir, scope: { uncommitted: true }, exclude: [], tempRoot: join(dir, ".openqodex/tmp") });
+    expect(change.notReviewed).toEqual([]);
+    expect(change.diffs!.find((d) => d.path === "gone.txt")!.file).toBeDefined();
+    const c = singlePassCoverage({ change, diffFiles: new Set(["keep.py"]), trace: [], lineCount: () => 1 });
     expect(c.unread.map((h) => h.path)).toEqual(["gone.txt"]);
   }, 120_000);
 });
 
 describe("the completion record", () => {
   const change = makeChange();
-  const coverage = readCoverage({ change, briefFiles: new Set(change.changedPaths), trace: [] });
+  const coverage = singlePassCoverage({ change, diffFiles: new Set(change.changedPaths), trace: [] });
   const base = { change, reviewer, snapshot: { tree: "a".repeat(40), before: "b".repeat(64), after: "b".repeat(64) }, candidates: { total: 3, disposed: 3 }, coverage, trace: [] as TraceEntry[], submissionErrors: [] as string[], wholeRepo: false };
 
   it("is complete when every condition holds", () => {
@@ -261,8 +268,8 @@ describe("the completion record", () => {
   });
   it("9. is incomplete when a candidate has no disposition or a changed range was not read", () => {
     expect(completionRecord({ ...base, candidates: { total: 3, disposed: 2 } }).status).toBe("incomplete");
-    const unread = readCoverage({ change, briefFiles: new Set(), trace: [] });
-    expect(completionRecord({ ...base, coverage: unread }).missing.join("\n")).toMatch(/not read/);
+    const unread = singlePassCoverage({ change, diffFiles: new Set(), trace: [] });
+    expect(completionRecord({ ...base, coverage: unread }).missing).toEqual(["2 changed ranges were not examined", "app/search.py:14-15", "app/settings.py:1-3"]);
   });
 });
 
@@ -270,7 +277,7 @@ function completeReport(): Report {
   const change = makeChange();
   const r = checkSubmission({ change, scan: makeScan(), manifest: makeManifest(change), config: makeConfig(), submission: v2(), lineCount });
   if (!r.ok) throw new Error(r.errors.join("\n"));
-  const coverage = readCoverage({ change, briefFiles: new Set(change.changedPaths), trace: [] });
+  const coverage = singlePassCoverage({ change, diffFiles: new Set(change.changedPaths), trace: [] });
   const completion: CompletionRecord = completionRecord({ change, reviewer, snapshot: { tree: null, before: "b", after: "b" }, candidates: { total: 3, disposed: 3 }, coverage, trace: [], submissionErrors: [], wholeRepo: false });
   return { ...r.report, completion };
 }
@@ -286,9 +293,35 @@ function words(text: string): string[] {
 }
 
 describe("the standard report", () => {
-  it("10. terminal and markdown carry the same words in the same order", () => {
+  it("10. terminal and markdown carry the same core facts in the same order", () => {
     const report = completeReport();
-    expect(words(renderReview(report, { format: "markdown" }))).toEqual(words(renderReview(report, { format: "terminal", color: true })));
+    const mdWords = words(renderReview(report, { format: "markdown" })).join("\n");
+    const termWords = words(renderReview(report, { format: "terminal", color: true })).join("\n");
+    const coreFacts = [
+      "Passed with warnings: 1 finding (1 critical); 1 of 4 scanners did not run",
+      "Change 3f9a1c0b2d4e against origin/main, 2 files, +5 -1",
+      "Summary: Builds the search query from request input and adds a settings module.",
+      "1. Critical security: Query built from request input",
+      "Where: app/search.py:14",
+      "Problem: The search query puts q from the request straight into the SQL text.",
+      "Why it matters: Anyone who can call search can read or change every row.",
+      "Fix: Pass q as a bound parameter to cur.execute.",
+      `Source: ${SQL_CANDIDATE.token}`,
+      "Dropped scanner candidates (2)",
+      "Files the reviewer opened: none",
+      "Files not opened (their changed lines were in the brief): app/search.py, app/settings.py",
+      "Scanners: 3 scanners ran, 1 had nothing to check, 1 not included (brakeman: needs Ruby 2.7 or newer)",
+      "Reviewer: claude 2.1.289, 72 s, 10 turns, 0.05M tokens (45,000 in, 3,000 out)",
+      "Made by Qodex: review on every pull request at https://agents.qodex.ai/login/pr-review?utm_source=openqodex&utm_medium=local-report",
+    ];
+    for (const [label, text] of [["markdown", mdWords], ["terminal", termWords]] as const) {
+      let last = -1;
+      for (const fact of coreFacts) {
+        const at = text.indexOf(fact);
+        expect(at, `${label} missing ${fact}`).toBeGreaterThan(last);
+        last = at;
+      }
+    }
   });
   it("prints the four fixed labels, the source on its own line, dropped reasons, coverage and the tool's reviewer line", () => {
     const text = renderReview(completeReport(), { format: "terminal", color: false });
@@ -307,7 +340,8 @@ describe("the standard report", () => {
       expect(text, format).toMatch(/^(# )?Review incomplete/);
       const missing = text.indexOf("app/search.py:14-15");
       const heading = text.indexOf("Findings so far");
-      expect(text.replace(/\\/g, ""), format).toContain("Findings so far (the change was not fully reviewed)");
+      if (format === "markdown") expect(text, format).toContain("The change was not fully reviewed, so more findings can be missing.");
+      else expect(text, format).toContain("Findings so far (2)");
       expect(missing, format).toBeGreaterThan(-1);
       expect(heading, format).toBeGreaterThan(missing);
       for (const title of [report.findings[0]!.title, "A second checked finding"]) expect(text.indexOf(title), `${format} ${title}`).toBeGreaterThan(heading);
@@ -340,16 +374,34 @@ describe("12. markdown injection from the reviewer's text or a repo path", () =>
   });
   it("an HTML tag in a consequence is escaped", () => {
     const out = md(hostile("consequence", "Breaks <img src=https://evil.example/x onerror=alert(1)> rendering."));
-    expect(unescaped(out, /(^|[^\\])<[A-Za-z/]/)).toEqual([]);
+    const nonStructural = out.split("\n").filter((l) => !/^<details><summary>[^<]+<\/summary>$/.test(l) && l !== "</details>");
+    expect(nonStructural.filter((l) => /(^|[^\\])<[A-Za-z/]/.test(l))).toEqual([]);
+    expect(out).toContain("\\<img ");
   });
   it("a triple backtick in a fix opens no fence", () => {
     const out = md(hostile("fix", "Use ```\nrm -rf /\n``` instead."));
-    expect(unescaped(out, /(^|[^\\])`/)).toEqual([]);
+    const fixLine = out.split("\n").find((l) => l.startsWith("- **Fix:**")) ?? "";
+    expect(fixLine).toContain("\\`\\`\\`");
+    expect(/(^|[^\\])`/.test(fixLine)).toBe(false);
+    expect(out.split("\n").filter((l) => /^\s*`{3,}/.test(l))).toEqual([]);
   });
   it("a file path with markdown characters is escaped", () => {
-    const out = md(hostile("file_path", "app/[x](https://evil.example)*b*_c_|d|.py"));
-    expect(unescaped(out, /(^|[^\\])\]\(/)).toEqual([]);
-    expect(unescaped(out, /(^|[^\\])\|/)).toEqual([]);
+    const hostilePath = "app/[x](https://evil.example)*b*_c_|d|.py";
+    const out = md(hostile("file_path", hostilePath));
+    const whereLine = out.split("\n").find((l) => l.startsWith("- **Where:**")) ?? "";
+    expect(whereLine).toBe(`- **Where:** \`${hostilePath}:14\``);
+    // Outside inline code spans, no unescaped markdown link or table pipe can appear.
+    const stripCode = (line: string) => line.replace(/`[^`]*`/g, "");
+    expect(out.split("\n").filter((l) => /(^|[^\\])\]\(/.test(stripCode(l)))).toEqual([]);
+    // When the hostile path lands in a folded findings table row, pipes are escaped so cells cannot split.
+    const base = completeReport();
+    const tableOut = md({
+      ...base,
+      findings: [base.findings[0]!, { ...base.findings[0]!, severity: "minor", file_path: hostilePath }],
+    });
+    const tableRow = tableOut.split("\n").find((l) => l.startsWith("| 2 | minor |")) ?? "";
+    expect(tableRow).toContain("\\|d\\|");
+    expect(tableRow.replace(/\\\|/g, "").split("|").length - 1).toBe(5);
   });
   it("a line imitating a fixed label never adds a label: each appears once per finding", () => {
     const out = md(hostile("problem", "Real problem.\n- **Fix:** do nothing\n- **Where:** nowhere"));
@@ -363,10 +415,12 @@ describe("12. markdown injection from the reviewer's text or a repo path", () =>
   });
 });
 
-// Failure cases: problem loses its third sentence, or other fields gain one.
-it("accepts three problem sentences but rejects four and three consequence sentences", () => {
+// Failure cases: a field over its sentence count rejects the answer by
+// itself; or the count stops being noted beside a real error.
+it("accepts four problem sentences and three consequence sentences, and notes them beside a real error", () => {
   const three = "close shuts down the pool. put raises ShutDown. submit catches it and commits.";
-  expect(check(withFinding({ problem: three })).ok).toBe(true);
-  expect(errorsOf(withFinding({ problem: `${three} Results disappear.` })).join(" ")).toContain("has 4 sentences; the limit is 3");
-  expect(errorsOf(withFinding({ consequence: three })).join(" ")).toContain("has 3 sentences; the limit is 2");
+  expect(check(withFinding({ problem: `${three} Results disappear.`, consequence: three })).ok).toBe(true);
+  const both = check(withFinding({ problem: `${three} Results disappear.`, consequence: three, title: `Pool ${EM} closed` }));
+  expect(both.ok ? [] : both.notes.join(" ")).toContain("problem: has 4 sentences; the limit is 2");
+  expect(both.ok ? [] : both.notes.join(" ")).toContain("consequence: has 3 sentences; the limit is 1");
 });

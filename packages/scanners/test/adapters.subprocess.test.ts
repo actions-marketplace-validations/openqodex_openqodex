@@ -1,12 +1,15 @@
 // Real binaries on tiny planted inputs, one case per builtin scanner: each
 // guards that scanner's invocation, output parser, changed-line filter and tool
 // resolution together. Run by the end-to-end config, not the unit config.
+import { makeLineSet } from "../../../tests/line-set.mjs";
 import { randomBytes } from "node:crypto";
-import { readdirSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { REDACTED } from "@openqodex/core";
-import { removeTempDirs, tempDir } from "../../../tests/temp-dirs.mjs";
-import { plant, resolveFirst, scan, withLoggingProxy } from "./subprocess-support.js";
+import { REDACTED, parseConfig } from "@openqodex/core";
+import { runScanners } from "@openqodex/scanners";
+import { adoptTempDir, removeTempDirs, tempDir } from "../../../tests/temp-dirs.mjs";
+import { installedOnly, plant, resolveFirst, scan, withLoggingProxy } from "./subprocess-support.js";
 import type { Case } from "./subprocess-support.js";
 
 const generatedSecret = `sk_live_${randomBytes(12).toString("hex")}`;
@@ -23,7 +26,7 @@ export default function Page({ id }: { id: string }) {
 
 const cases: Case[] = [
   { scanner: "gitleaks", rule: "stripe-access-token", files: { "config.py": `STRIPE_KEY = '${generatedSecret}'\n` }, anchor: "config.py" },
-  { scanner: "osv-scanner", rule: "GHSA-p6mc-m468-83gw", files: { "package-lock.json": JSON.stringify({ name: "tiny", lockfileVersion: 2, packages: { "": { name: "tiny" }, "node_modules/lodash": { version: "4.17.15" } } }, null, 2) }, anchor: "package-lock.json", network: true },
+  { scanner: "osv-scanner", rule: "GHSA-35jh-r3h4-6jhm", files: { "package-lock.json": JSON.stringify({ name: "tiny", lockfileVersion: 2, packages: { "": { name: "tiny" }, "node_modules/lodash": { version: "4.17.15" } } }, null, 2) }, anchor: "package-lock.json", network: true },
   { scanner: "sqllint", rule: "security-definer-no-search-path", files: { "db/unsafe.sql": "CREATE FUNCTION public.do_thing() RETURNS void\nLANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN END $$;\n" }, anchor: "db/unsafe.sql" },
   { scanner: "semgrep", rule: "python.lang.security.audit.formatted-sql-query.formatted-sql-query", files: { "search.py": `import sqlite3
 from flask import request
@@ -46,6 +49,23 @@ def query():
   { scanner: "ruff", rule: "DJ001", files: { "requirements.txt": "Django==5.0\n", "shop/models.py": "from django.db import models\n\n\nclass Item(models.Model):\n    name = models.CharField(max_length=10, null=True)\n\n    def __str__(self):\n        return self.name\n" }, anchor: "shop/models.py" },
   { scanner: "golangci", rule: "gosec", files: { "go.mod": "module example.com/tiny\n\ngo 1.22\n", "main.go": "package main\nimport \"crypto/md5\"\nfunc main() { _ = md5.New() }\n" }, anchor: "main.go", runtime: /^needs Go/ },
 ];
+
+// A Go module that requires a module no cache holds. A real project has its
+// go.sum; only the module cache is empty.
+function needsDeps(extra: Record<string, string> = {}): Case {
+  return {
+    scanner: "golangci",
+    rule: "",
+    files: {
+      "go.mod": "module example.com/needsdeps\n\ngo 1.22\n\nrequire github.com/openqodex-test/not-downloaded v1.2.3\n",
+      "go.sum": "github.com/openqodex-test/not-downloaded v1.2.3 h1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\ngithub.com/openqodex-test/not-downloaded v1.2.3/go.mod h1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n",
+      "main.go": "package main\n\nimport \"github.com/openqodex-test/not-downloaded\"\n\nfunc main() { notdownloaded.Do() }\n",
+      ...extra,
+    },
+    anchor: "main.go",
+  };
+}
+const NOT_DOWNLOADED_ROOT = "not run on the Go module at the repository root. Its dependencies are not in the Go module cache, such as github.com/openqodex-test/not-downloaded. To fix, run go mod download";
 
 let ran = 0; let skipped = 0;
 afterAll(() => {
@@ -84,6 +104,31 @@ describe("builtin scanner subprocesses", () => {
     expect(second.scan.candidates).toContainEqual(expect.objectContaining({ source: "golangci", ruleId: spec.rule, filePath: spec.anchor }));
   }, 300_000);
 
+  // A review scans a snapshot made for it alone, so the linter's cache folder
+  // for it can never be used again; kept, those folders piled up by the
+  // hundred and pushed out the warm cache of a real repository.
+  it("golangci removes a snapshot's own cache folder when its scan ends", async () => {
+    const spec = cases.find((c) => c.scanner === "golangci")!;
+    const caches = join(process.env.OPENQODEX_HOME!, "cache", "golangci");
+    const listed = () => new Set(existsSync(caches) ? readdirSync(caches) : []);
+    const added = (before: Set<string>) => [...listed()].filter((name) => !before.has(name));
+    // A scan of a folder outside the snapshots keeps its new cache folder.
+    let before = listed();
+    const kept = await scan(spec);
+    if (kept.scan.scanners[0]!.status === "not_installed") { process.stdout.write(`golangci: ${kept.scan.scanners[0]!.reason}\n`); return; }
+    expect(added(before)).toHaveLength(1);
+    // The same files in a snapshot under <home>/checkouts/.
+    const folder = join(process.env.OPENQODEX_HOME!, "checkouts", `golangci-${randomBytes(4).toString("hex")}`);
+    adoptTempDir(folder);
+    const tree = join(folder, "tree");
+    mkdirSync(tree, { recursive: true });
+    for (const [name, body] of Object.entries(spec.files)) writeFileSync(join(tree, name), body);
+    before = listed();
+    const snapshot = await scan(spec, tree);
+    expect(snapshot.scan.candidates).toContainEqual(expect.objectContaining({ source: "golangci", ruleId: spec.rule, filePath: spec.anchor }));
+    expect(added(before)).toEqual([]);
+  }, 300_000);
+
   // A package golangci-lint cannot type-check is never linted. The pinned
   // binary must report that in a form the adapter reads, or the scan reads clean.
   it("golangci reports a type-check failure instead of a clean scan", async () => {
@@ -101,6 +146,123 @@ describe("builtin scanner subprocesses", () => {
     expect(result.scan.scanners[0]!.reason).toContain("could not type-check");
     expect(result.scan.scanners[0]!.reason).toContain("undefinedName");
     expect(result.scan.candidates).toEqual([]);
+  }, 300_000);
+
+  // Issue 307: a module that cannot type-check keeps the scan failed when
+  // another module of the change yields a finding, and that finding stays.
+  it("golangci stays failed on one module's type-check error next to another module's finding", async () => {
+    const result = await scan({
+      scanner: "golangci",
+      rule: "",
+      files: {
+        "good/go.mod": "module example.com/good\n\ngo 1.22\n",
+        "good/main.go": "package main\nimport \"crypto/md5\"\nfunc main() { _ = md5.New() }\n",
+        "broken/go.mod": "module example.com/broken\n\ngo 1.22\n",
+        "broken/main.go": "package main\nimport \"fmt\"\nfunc main() { fmt.Println(undefinedName) }\n",
+      },
+      anchor: "good/main.go",
+    });
+    if (result.scan.scanners[0]!.status === "not_installed") { process.stdout.write(`golangci: ${result.scan.scanners[0]!.reason}\n`); return; }
+    expect(result.scan.scanners[0]!.status).toBe("failed");
+    expect(result.scan.scanners[0]!.reason).toContain("could not type-check");
+    expect(result.scan.scanners[0]!.reason).toContain("undefinedName");
+    expect(result.scan.candidates).toContainEqual(expect.objectContaining({ source: "golangci", ruleId: "gosec", filePath: "good/main.go" }));
+  }, 300_000);
+
+  // Issues 289 and 290: two states of the developer's machine read as a
+  // golangci failure, "failed for a reason not listed". A Go file with no
+  // go.mod above it, and a module whose dependencies are not in the Go module
+  // cache (the scan keeps Go offline), are skips with the fixing command.
+  it("golangci skips a changed Go file outside any module with the reason, and does not fail", async () => {
+    const result = await scan({
+      scanner: "golangci",
+      rule: "",
+      files: { "tools/gen.go": "package main\nfunc main() {}\n" },
+      anchor: "tools/gen.go",
+    });
+    if (result.scan.scanners[0]!.status === "not_installed") { process.stdout.write(`golangci: ${result.scan.scanners[0]!.reason}\n`); return; }
+    expect(result.scan.scanners[0]!.status).toBe("disabled");
+    expect(result.scan.scanners[0]!.reason).toBe("not run on tools/. No go.mod is at or above these Go files, so they are not in a Go module. To fix, run go mod init <module path> in that folder");
+  }, 300_000);
+
+  it("golangci skips a module whose dependencies are not downloaded, names go mod download, and does not fail", async () => {
+    const result = await scan(needsDeps());
+    if (result.scan.scanners[0]!.status === "not_installed") { process.stdout.write(`golangci: ${result.scan.scanners[0]!.reason}\n`); return; }
+    expect(result.scan.scanners[0]!.status).toBe("disabled");
+    expect(result.scan.scanners[0]!.reason).toBe(NOT_DOWNLOADED_ROOT);
+  }, 300_000);
+
+  // The library on a server reads modules from a file proxy, not GOPROXY=off,
+  // and Go words the missing module differently there.
+  it("golangci skips the same module with the same reason on the server path", async () => {
+    const spec = needsDeps();
+    const repo = plant(spec);
+    const paths = Object.keys(spec.files);
+    const result = await runScanners({
+      repoDir: repo,
+      changedPaths: paths,
+      coverage: new Map(paths.map((p) => [p, makeLineSet(readFileSync(join(repo, p), "utf8").split("\n").map((_, i) => i + 1))])),
+      config: parseConfig("").config,
+      resolveTool: installedOnly(),
+      only: ["golangci"],
+      scratchRoot: join(tempDir("oq-golangci-server-"), "scratch"),
+    });
+    if (result.scan.scanners[0]!.status === "not_installed") { process.stdout.write(`golangci: ${result.scan.scanners[0]!.reason}\n`); return; }
+    expect(result.scan.scanners[0]!.status, result.scan.scanners[0]!.reason ?? "").toBe("disabled");
+    expect(result.scan.scanners[0]!.reason).toBe(NOT_DOWNLOADED_ROOT);
+  }, 300_000);
+
+  // Review round 1: the skip swallowed a real compile error that sat in the
+  // same folder as the missing import.
+  it("golangci fails, not skips, on a real compile error next to an import that is not downloaded", async () => {
+    const spec = needsDeps({ "other.go": "package main\n\nvar y int = \"s\"\n" });
+    const result = await scan(spec);
+    if (result.scan.scanners[0]!.status === "not_installed") { process.stdout.write(`golangci: ${result.scan.scanners[0]!.reason}\n`); return; }
+    expect(result.scan.scanners[0]!.status).toBe("failed");
+    expect(result.scan.scanners[0]!.reason).toContain("could not type-check");
+    expect(result.scan.scanners[0]!.reason).toContain("cannot use");
+    // The reason still names the missing dependency and its fix.
+    expect(result.scan.scanners[0]!.reason).toContain("github.com/openqodex-test/not-downloaded");
+    expect(result.scan.scanners[0]!.reason).toContain("To fix, run go mod download");
+  }, 300_000);
+
+  // A package of the repo that imports the missing module: the reason names
+  // the missing module, not the repo's own package.
+  it("golangci names the missing module when the repo's own package imports it", async () => {
+    const all = needsDeps({ "b/b.go": "package b\n\nimport notdownloaded \"github.com/openqodex-test/not-downloaded\"\n\nvar F = notdownloaded.Do\n", "main.go": "package main\n\nimport \"example.com/needsdeps/b\"\n\nfunc main() { _ = b.F }\n" });
+    const repo = plant(all);
+    const result = await scan({ ...all, files: { "main.go": all.files["main.go"]! } }, repo);
+    if (result.scan.scanners[0]!.status === "not_installed") { process.stdout.write(`golangci: ${result.scan.scanners[0]!.reason}\n`); return; }
+    expect(result.scan.scanners[0]!.status).toBe("disabled");
+    expect(result.scan.scanners[0]!.reason).toBe(NOT_DOWNLOADED_ROOT);
+  }, 300_000);
+
+  // golangci-lint reports no linter's issue for any package of a run that
+  // has a type-check error: the package that loaded must still be linted.
+  it("golangci still lints a clean package next to one whose import is not downloaded", async () => {
+    const spec = needsDeps({ "clean/c.go": "package clean\n\nimport \"os\"\n\nfunc H() { os.Chmod(\"x\", 0o777) }\n" });
+    const result = await scan(spec);
+    if (result.scan.scanners[0]!.status === "not_installed") { process.stdout.write(`golangci: ${result.scan.scanners[0]!.reason}\n`); return; }
+    expect(result.scan.scanners[0]!.status).toBe("ran");
+    expect(result.scan.scanners[0]!.reason).toBe("not run on some packages of the Go module at the repository root. Its dependencies are not in the Go module cache, such as github.com/openqodex-test/not-downloaded. To fix, run go mod download");
+    expect(result.scan.candidates).toContainEqual(expect.objectContaining({ source: "golangci", filePath: "clean/c.go" }));
+  }, 300_000);
+
+  // The other side of the line above: an import that no required module
+  // provides is a defect of the change, so it stays a failure.
+  it("golangci still fails on a changed import that no required module provides", async () => {
+    const result = await scan({
+      scanner: "golangci",
+      rule: "",
+      files: {
+        "go.mod": "module example.com/noreq\n\ngo 1.22\n",
+        "main.go": "package main\n\nimport \"github.com/openqodex-test/not-required\"\n\nfunc main() { notrequired.Do() }\n",
+      },
+      anchor: "main.go",
+    });
+    if (result.scan.scanners[0]!.status === "not_installed") { process.stdout.write(`golangci: ${result.scan.scanners[0]!.reason}\n`); return; }
+    expect(result.scan.scanners[0]!.status).toBe("failed");
+    expect(result.scan.scanners[0]!.reason).toContain("could not type-check");
   }, 300_000);
 
   it("oxlint's React rules stay off for a file outside a React project, and the run says which files had them", async () => {
@@ -133,7 +295,7 @@ describe("builtin scanner subprocesses", () => {
     const pom = "<project><modelVersion>4.0.0</modelVersion><groupId>a</groupId><artifactId>b</artifactId><version>1</version><dependencies><dependency><groupId>org.apache.logging.log4j</groupId><artifactId>log4j-core</artifactId><version>2.14.1</version></dependency></dependencies></project>\n";
     const { result, hosts } = await withLoggingProxy(() => scan({ scanner: "osv-scanner", rule: "", files: { "bun.lock": bun, "pom.xml": pom }, anchor: "" }));
     expect(result.scan.scanners[0]!.status).toBe("ran");
-    expect(result.scan.candidates).toContainEqual(expect.objectContaining({ source: "osv-scanner", ruleId: "GHSA-p6mc-m468-83gw", filePath: "bun.lock" }));
+    expect(result.scan.candidates).toContainEqual(expect.objectContaining({ source: "osv-scanner", ruleId: "GHSA-35jh-r3h4-6jhm", filePath: "bun.lock" }));
     expect(hosts).toEqual(["api.osv.dev"]);
   }, 300_000);
 

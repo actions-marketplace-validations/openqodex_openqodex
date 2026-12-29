@@ -3,8 +3,9 @@
 //
 // Order of work: the selector (select.ts) decides which builtin scanners
 // the change calls for, from the files, the project each file is in and the
-// config; the tool is resolved only for those, everything runs in
-// parallel, then one pipeline: paths rebased to repo-relative, the
+// config; the tool is resolved only for those, scanners run in a bounded
+// pool (sized by cores and memory unless overridden), then one pipeline:
+// paths rebased to repo-relative, the
 // changed-line filter, the fixture filter, `disabled_rules`, one fixed
 // order, cross-scanner dedup, a severity sort, candidate ids. Custom
 // scanners join after the builtins through the same pipeline. Every raw
@@ -25,6 +26,7 @@ import {
   matchesGlob,
   REDACTED,
   redactSecrets,
+  scannerConcurrency,
   SETTINGS_RULE,
   SUPPRESSION_RULE,
 } from "@openqodex/core";
@@ -38,15 +40,15 @@ import type {
   ScanResult,
   ScannerRunSummary,
   ScannerSelection,
-  ScannerSeverity,
   ScannerSource,
   ScannerStages,
   StaticFinding,
   TrailEntry,
   TrailStage,
 } from "@openqodex/core";
+import { checkoutReason } from "./exec.js";
 import { sameProblemClass } from "./same-problem.js";
-import { ADAPTERS, IN_PROCESS, SETTINGS_FILES } from "./adapters/index.js";
+import { ADAPTERS, IN_PROCESS, SETTINGS_FILES, matchesSettingsFile } from "./adapters/index.js";
 import { repoFacts, type RepoFacts } from "./detect.js";
 import { DISABLED_REASON, NOTHING_TO_CHECK, selectScanners, type ScannerChoice } from "./select.js";
 import type { SettingsFile } from "./adapters/index.js";
@@ -56,6 +58,17 @@ import type { Adapter } from "./adapters/index.js";
 import { dropFixtureFindings, overlapsCoverage } from "./filter.js";
 import { laptopScratch, scratchAt, type Scratch } from "./scratch.js";
 import { SEMGREP_MAX_TARGET_BYTES } from "./adapters/semgrep.js";
+import {
+  baseAdvisoryKey,
+  consolidateOsvFindings,
+  copyDependencyFact,
+  copyUnanchoredFlag,
+  getBaseAdvisoryMap,
+  getDependencyFact,
+  isUnanchoredFinding,
+  severityRank,
+  type BaseAdvisoryMap,
+} from "./adapters/osv-scanner.js";
 import { findMarkers, SUPPRESSION_MARKERS } from "./suppression.js";
 
 // A custom scanner prepared by the custom module. `skipped` is set when the
@@ -90,6 +103,7 @@ type Outcome = {
   findings: StaticFinding[];
   secrets: string[];
   checked?: { token: string; files: string[] }[];
+  baseAdvisories?: BaseAdvisoryMap;
 };
 
 export async function runScanners(args: {
@@ -101,9 +115,10 @@ export async function runScanners(args: {
   // The changed lines. Absent for a whole-repo review: then every finding
   // in a file of `changedPaths` is kept, whatever its line.
   coverage?: DiffCoverage;
-  // The base's copy of a file (null when the base has none): what tells
-  // whether a change altered what a scanner reads from a shared file such
-  // as pyproject.toml.
+  // The base's copy of a file (null when the base has none): tells whether a
+  // change altered what a scanner reads from a shared file such as
+  // pyproject.toml, and distinguishes a whole-added lockfile from a modified
+  // one. Without it, an unanchored lockfile advisory is not counted.
   baseText?: (path: string) => Promise<string | null>;
   config: Config;
   resolveTool: ResolveTool;
@@ -117,6 +132,11 @@ export async function runScanners(args: {
   // this one, and every scanner process gets its HOME and TMPDIR there. The
   // caller removes it when the run is done.
   scratchRoot?: string;
+  // Maximum scanners to run at once. Left out, sized from host cores and
+  // memory (scannerConcurrency).
+  concurrency?: number;
+  // Optional review deadline (ms since epoch) to cap scaled scanner timeouts.
+  deadlineAt?: number;
 }): Promise<RunScannersResult> {
   const selected = (source: ScannerSource): boolean =>
     (!args.only || args.only.includes(source)) && !(args.skip ?? []).includes(source);
@@ -149,7 +169,7 @@ export async function runScanners(args: {
     ...chosen.map(({ scanner, wanted, paths, projects, skip }) => ({ scanner, wanted, paths, projects, skip })),
     ...(args.custom ?? []).map((c) => customSelection(c, args.changedPaths)),
   ];
-  const builtins = ADAPTERS.filter((a) => selected(a.source)).map((adapter) =>
+  const builtins: (() => Promise<Outcome>)[] = ADAPTERS.filter((a) => selected(a.source)).map((adapter) => () =>
     guard(adapter.source, async () => {
       const treeError = treeAdapters.includes(adapter) ? inventoryError : null;
       const choice = choices.get(adapter.source)!;
@@ -162,10 +182,11 @@ export async function runScanners(args: {
       return { ...outcome, summary: { ...outcome.summary, reason: outcome.summary.reason ? `${named}; ${outcome.summary.reason}` : named } };
     }),
   );
-  const customs = (args.custom ?? [])
+  const customs: (() => Promise<Outcome>)[] = (args.custom ?? [])
     .filter((c) => selected(c.source))
-    .map((custom) => guard(custom.source, () => runCustom(custom, { ...args, scratch })));
-  const outcomes = await Promise.all([...builtins, ...customs]);
+    .map((custom) => () => guard(custom.source, () => runCustom(custom, { ...args, scratch })));
+  const limit = normalizeConcurrency(args.concurrency ?? scannerConcurrency());
+  const outcomes = await runPool([...builtins, ...customs], limit);
 
   const secrets = outcomes.flatMap((o) => o.secrets);
 
@@ -175,10 +196,30 @@ export async function runScanners(args: {
   const inScope = new Set(args.changedPaths);
   const coverage = args.coverage;
   const raw = outcomes.flatMap((o) => toRunDirRelative(o.findings, args.repoDir));
+  // An unanchored lockfile advisory (emitted at line 1) stays counted only when
+  // the base has no copy of the file (the change added the lockfile whole).
+  // For a modified lockfile, changed line 1 must not promote it to a candidate.
+  const addedUnanchored = new Set<string>();
+  if (coverage && args.baseText) {
+    const paths = new Set<string>();
+    for (const f of raw) {
+      if (isUnanchoredFinding(f) && inScope.has(f.filePath) && overlapsCoverage(f, coverage)) paths.add(f.filePath);
+    }
+    await Promise.all(
+      [...paths].map(async (filePath) => {
+        if ((await args.baseText!(filePath).catch(() => "")) === null) addedUnanchored.add(filePath);
+      }),
+    );
+  }
   // The stage that dropped each finding one did: the trail's record of it.
   const dropped = new Map<StaticFinding, TrailStage>();
   const lineStage = (f: StaticFinding): TrailStage | null => {
-    if (coverage ? overlapsCoverage(f, coverage) : inScope.has(f.filePath)) return null;
+    if (coverage) {
+      if (isUnanchoredFinding(f) && inScope.has(f.filePath) && !addedUnanchored.has(f.filePath)) return "changed-lines";
+      if (overlapsCoverage(f, coverage)) return null;
+    } else if (inScope.has(f.filePath)) {
+      return null;
+    }
     return inScope.has(f.filePath) ? "changed-lines" : "outside-change";
   };
   const informational = new Set<StaticFinding>();
@@ -194,6 +235,79 @@ export async function runScanners(args: {
     if (stage !== null) dropped.set(f, stage);
     return stage === null;
   });
+  const baseAdvisories = outcomes.find((o) => o.baseAdvisories !== undefined)?.baseAdvisories;
+  const baseMatched = new Set<StaticFinding>();
+  if (baseAdvisories && baseAdvisories.size > 0) {
+    // Collect head versions per (filePath, packageName, advisoryId) across all
+    // raw lockfile findings carrying dependency facts, so an untouched
+    // pre-existing vulnerable version still counts in Vh when deciding whether
+    // another vulnerable copy was added rather than bumped in place.
+    const headVersions = new Map<string, Map<string, Set<string>>>();
+    for (const f of raw) {
+      const fact = getDependencyFact(f);
+      if (!fact) continue;
+      let byKey = headVersions.get(f.filePath);
+      if (!byKey) {
+        byKey = new Map();
+        headVersions.set(f.filePath, byKey);
+      }
+      for (const id of [f.ruleId, ...(fact.aliases ?? [])]) {
+        if (!id) continue;
+        const key = baseAdvisoryKey(fact.name, id);
+        let versions = byKey.get(key);
+        if (!versions) {
+          versions = new Set();
+          byKey.set(key, versions);
+        }
+        versions.add(fact.version);
+      }
+    }
+    for (const f of merged) {
+      if (informational.has(f)) continue;
+      const fact = getDependencyFact(f);
+      if (!fact) continue;
+      const baseByKey = baseAdvisories.get(f.filePath);
+      if (!baseByKey) continue;
+      const ids = [f.ruleId, ...(fact.aliases ?? [])];
+      const baseVersions = new Set<string>();
+      let maxBaseRank = -1;
+      for (const id of ids) {
+        if (!id) continue;
+        const entry = baseByKey.get(baseAdvisoryKey(fact.name, id));
+        if (!entry) continue;
+        for (const v of entry.versions) baseVersions.add(v);
+        if (entry.maxSeverityRank > maxBaseRank) maxBaseRank = entry.maxSeverityRank;
+      }
+      // Base severity ranks come from osv-scanner's CVSS scale, whereas
+      // cargo-deny rates every vulnerability "high" regardless of CVSS score.
+      // Only compare severity ranks for findings on the same scale.
+      const worsened = f.source === "osv-scanner" && severityRank(f.severity) > maxBaseRank;
+      if (baseVersions.size === 0 || worsened) continue;
+      if (baseVersions.has(fact.version)) {
+        informational.add(f);
+        baseMatched.add(f);
+        continue;
+      }
+      const headByKey = headVersions.get(f.filePath);
+      const vh = new Set<string>();
+      if (headByKey) {
+        for (const id of ids) {
+          if (!id) continue;
+          const versions = headByKey.get(baseAdvisoryKey(fact.name, id));
+          if (!versions) continue;
+          for (const v of versions) vh.add(v);
+        }
+      }
+      let added = 0;
+      for (const v of vh) if (!baseVersions.has(v)) added++;
+      let removed = 0;
+      for (const v of baseVersions) if (!vh.has(v)) removed++;
+      if (added <= removed) {
+        informational.add(f);
+        baseMatched.add(f);
+      }
+    }
+  }
   let own: StaticFinding[] = [];
   if (coverage) {
     // A changed settings file and an added suppression comment silence their
@@ -258,16 +372,25 @@ export async function runScanners(args: {
   const outsideFindings = postRules.filter((f) => informational.has(f)).sort(order);
   const mergedInto = new Map<StaticFinding, string[]>();
   const absorbed = new Map<StaticFinding, StaticFinding>();
-  const deduped = dedupByRuleClass(ordered, mergedInto, absorbed);
+  const originalOf = new Map<StaticFinding, StaticFinding>();
+  const deduped = consolidateOsvFindings(
+    dedupByRuleClass(ordered, mergedInto, absorbed),
+    mergedInto,
+    absorbed,
+    originalOf,
+  );
   deduped.sort((a, b) => severityRank(b.severity) - severityRank(a.severity));
 
   const ids = new Map<StaticFinding, string>();
   const candidates: Candidate[] = deduped.map((f, i) => {
-    ids.set(f, `c${i + 1}`);
+    const id = `c${i + 1}`;
+    ids.set(f, id);
+    const orig = originalOf.get(f);
+    if (orig) ids.set(orig, id);
     return {
       ...f,
       message: redactCut(f.message, secrets),
-      id: `c${i + 1}`,
+      id,
       token: `${f.source}:${f.ruleId}`,
       reviewSeverity: mapScannerSeverity(f.severity),
       ...(mergedInto.has(f) ? { alsoReportedBy: mergedInto.get(f) } : {}),
@@ -277,7 +400,14 @@ export async function runScanners(args: {
     const id = `o${i + 1}`;
     ids.set(f, id);
     dropped.set(f, "shown");
-    return { ...f, message: redactCut(f.message, secrets), id, token: `${f.source}:${f.ruleId}`, reviewSeverity: mapScannerSeverity(f.severity) };
+    return {
+      ...f,
+      message: redactCut(f.message, secrets),
+      id,
+      token: `${f.source}:${f.ruleId}`,
+      reviewSeverity: mapScannerSeverity(f.severity),
+      ...(baseMatched.has(f) ? { outsideReason: "base_advisory" as const } : {}),
+    };
   });
   const { trail, omitted, stages } = trailOf(raw.concat(own), { dropped, absorbed, ids, order, secrets });
 
@@ -286,7 +416,7 @@ export async function runScanners(args: {
   const scanners = outcomes.map((o) => ({
     ...o.summary,
     keptCount: kept.get(o.summary.scanner) ?? 0,
-    reason: o.summary.reason === null ? null : oneLine(redactCut(checkoutReason(o.summary.reason, args.repoDir), secrets)),
+    reason: o.summary.reason === null ? null : clipReason(redactCut(checkoutReason(o.summary.reason, args.repoDir), secrets), o.summary.scanner === "golangci"),
     stages: stages.get(o.summary.scanner) ?? { changedLines: 0, fixtures: 0, rules: 0, merged: 0 },
   }));
   args.onProgress?.(stageLine(scanners, candidates.length));
@@ -316,29 +446,6 @@ export async function runScanners(args: {
     secrets,
     checked,
   };
-}
-
-// Redact before cutting the reason, so a long checkout root cannot survive
-// as a partial path. Tools may resolve a linked checkout to its real path.
-function checkoutReason(reason: string, repoDir: string): string {
-  const roots = new Set([path.resolve(repoDir)]);
-  try {
-    roots.add(fs.realpathSync(repoDir));
-  } catch {
-    // The scanner's failure still reports why this folder could not be read.
-  }
-  for (const root of [...roots].sort((a, b) => b.length - a.length)) {
-    reason = reason.replace(wholePath(root), "<checkout>");
-  }
-  return reason;
-}
-
-// `root` only where it is a whole path, so /work/repo-other stays when the
-// root is /work/repo. A dot after the root ends a sentence unless a name
-// follows it.
-function wholePath(root: string): RegExp {
-  const name = "[\\p{L}\\p{N}_@+~-]";
-  return new RegExp(`(?<!${name}|\\.)${root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?!${name}|\\.${name})`, "gu");
 }
 
 // The most entries a scan's trail holds. A whole-repository run of a large
@@ -484,15 +591,10 @@ async function settingsFindings(args: SettingsArgs): Promise<StaticFinding[]> {
   for (const [source, files] of Object.entries(SETTINGS_FILES) as [BuiltinScanner, readonly SettingsFile[]][]) {
     if (!args.wanted(source)) continue;
     for (const filePath of args.changedPaths) {
-      const name = filePath.slice(filePath.lastIndexOf("/") + 1);
-      const entry = files.find((f) => (f.anyFolder ? f.path === name : f.path === filePath));
+      const entry = files.find((f) => matchesSettingsFile(filePath, f));
       if (entry === undefined) continue;
       if (entry.reader && !(await touchesShared(args, filePath, entry.reader))) continue;
-      // A loop, not Math.min(...lines): a file can have more changed lines
-      // than a call can take as arguments.
-      let line = Infinity;
-      for (const n of args.coverage.get(filePath) ?? []) if (n < line) line = n;
-      if (line === Infinity) line = 1;
+      const line = args.coverage.get(filePath)?.min() ?? 1;
       out.push({
         source,
         ruleId: SETTINGS_RULE,
@@ -575,10 +677,12 @@ async function runBuiltin(
     repoDir: string;
     changedPaths: string[];
     coverage?: DiffCoverage;
+    baseText?: (path: string) => Promise<string | null>;
     config: Config;
     resolveTool: ResolveTool;
     scratch: Scratch;
     inventoryError: string | null;
+    deadlineAt?: number;
   },
 ): Promise<Outcome> {
   const started = Date.now();
@@ -608,8 +712,10 @@ async function runBuiltin(
     ...(adapter.tree ? { treePaths: choice.paths.filter((p) => !args.changedPaths.includes(p)) } : {}),
     tool,
     coverage: args.coverage,
+    baseText: args.baseText,
     facts,
     scratch: args.scratch,
+    ...(args.deadlineAt !== undefined ? { timeoutMs: Math.max(1, args.deadlineAt - Date.now()) } : {}),
   });
   if (args.inventoryError) {
     if (result.error) result.error = `${result.error}; ${args.inventoryError}`;
@@ -645,6 +751,29 @@ async function guard(source: ScannerSource, run: () => Promise<Outcome>): Promis
   }
 }
 
+function normalizeConcurrency(value: number): number {
+  if (!Number.isFinite(value)) return scannerConcurrency();
+  return Math.max(1, Math.floor(value));
+}
+
+// Runs lazy async tasks with at most `limit` in flight at once, preserving the
+// exact input order in the returned array.
+async function runPool<T>(tasks: readonly (() => Promise<T>)[], limit: number): Promise<T[]> {
+  const results = Array.from<T>({ length: tasks.length });
+  let next = 0;
+  const workerCount = Math.min(Math.max(1, Math.floor(limit)), tasks.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      for (;;) {
+        const index = next++;
+        if (index >= tasks.length) break;
+        results[index] = await tasks[index]!();
+      }
+    }),
+  );
+  return results;
+}
+
 // The time a scanner's tool took to resolve and how many changed files it
 // was handed.
 type Cost = { resolveMs: number; files: number };
@@ -665,8 +794,9 @@ function skippedOutcome(
 }
 
 // A scanner that ran. An error with no findings is a failure; an error next
-// to findings (one Go module of several failed, one .sql file unreadable)
-// keeps the findings and the note. A note (a folder held back) is the reason
+// to findings (one Go module of several timed out, one .sql file unreadable)
+// keeps the findings and the note, unless the adapter marks the error
+// failed (a Go module that could not type-check), which keeps both. A note (a folder held back) is the reason
 // of a scanner that ran. An adapter that chose not to run is disabled, with
 // its reason. The rule packs it consumed (semgrep) go on its summary.
 function ranOutcome(
@@ -678,7 +808,8 @@ function ranOutcome(
   errorIsFailure = false,
 ): Outcome {
   if (result.skipped) return skippedOutcome(scanner, "disabled", result.skipped, started, cost);
-  const failed = result.error !== null && (result.findings.length === 0 || errorIsFailure);
+  const failed = result.error !== null && (result.findings.length === 0 || errorIsFailure || result.failed === true);
+  const baseAdvisories = getBaseAdvisoryMap(result);
   return {
     summary: {
       scanner,
@@ -694,11 +825,21 @@ function ranOutcome(
     findings: result.findings,
     secrets: result.secrets ?? [],
     checked: failed ? [] : result.checked,
+    ...(baseAdvisories ? { baseAdvisories } : {}),
   };
 }
 
-function oneLine(text: string): string {
-  return text.replace(/\s+/g, " ").trim().slice(0, 300);
+// Clip a single-line reason to 300 characters AFTER checkout paths have been
+// hidden and secrets redacted. Keeps both the start (tool name and exit code)
+// and the end (the actual cause) unless startOnly is requested (golangci-lint).
+function clipReason(text: string, startOnly = false): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  if (flat.length <= 300) return flat;
+  if (startOnly) return flat.slice(0, 300);
+  const headLen = 80;
+  const sep = " ... ";
+  const tailLen = 300 - headLen - sep.length;
+  return `${flat.slice(0, headLen)}${sep}${flat.slice(-tailLen)}`;
 }
 
 // The scanner stage in one line: how many scanners ran, how many had
@@ -783,8 +924,52 @@ export function toRunDirRelative(
   };
   return findings.map((f) => {
     const filePath = rebaseFindingPath(f.filePath, runDir, realRunDirOnce);
-    return filePath === f.filePath ? f : { ...f, filePath };
+    const message = redactRunDirFromMessage(f.message, runDir, realRunDirOnce);
+    if (filePath === f.filePath && message === f.message) return f;
+    const rebased = { ...f, filePath, message };
+    copyUnanchoredFlag(f, rebased);
+    copyDependencyFact(f, rebased);
+    return rebased;
   });
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+// A scanner can quote an absolute path inside its message text, not only in
+// filePath (rubocop's Lint/DuplicateMethods names both definitions by the
+// path it was given). Both the given run dir and its resolved symlink are
+// stripped longest first and only at a left path boundary (start, whitespace,
+// quote, `(`, `=`, `:`, `[`, `<`, `{`, `,`, `;`, or `file://`), so a shorter
+// symlinked root cannot cut the middle out of its own realpath (such as
+// /private/tmp/work -> /privateapp) or out of another path with a shared
+// suffix. On Windows, match either separator and case-insensitively; POSIX
+// keeps literal `/` and case sensitivity.
+// Exported for unit tests.
+export function redactRunDirFromMessage(
+  message: string,
+  runDir: string,
+  realRunDirOnce: () => string,
+  paths: Pick<typeof path, "isAbsolute" | "sep"> = path,
+): string {
+  if (!message) return message;
+  const roots = [...new Set([runDir, realRunDirOnce()])]
+    .filter((root) => root && paths.isAbsolute(root))
+    .sort((a, b) => b.length - a.length);
+  const windows = paths.sep === "\\";
+  const leftBoundary = windows
+    ? "(?:^|[\\s'\"`(=:[<{,;])(?:file:///?)?"
+    : "(?:^|[\\s'\"`(=:[<{,;])(?:file://)?";
+  let out = message;
+  for (const root of roots) {
+    const rootPattern = windows
+      ? `${root.replace(/[\\/]+$/, "").split(/[\\/]/).map(escapeRegExp).join("[\\\\/]")}[\\\\/]`
+      : escapeRegExp(root.endsWith("/") ? root : `${root}/`);
+    const pattern = new RegExp(`(${leftBoundary})${rootPattern}`, windows ? "gi" : "g");
+    out = out.replace(pattern, "$1");
+  }
+  return out;
 }
 
 function rebaseFindingPath(
@@ -813,18 +998,6 @@ function relativeUnder(dir: string, absolutePath: string): string | null {
   if (!rel || path.isAbsolute(rel)) return null;
   if (rel === ".." || rel.startsWith(`..${path.sep}`)) return null;
   return rel;
-}
-
-const SEVERITY_RANK: Record<ScannerSeverity, number> = {
-  critical: 4,
-  high: 3,
-  medium: 2,
-  low: 1,
-  info: 0,
-};
-
-function severityRank(s: ScannerSeverity): number {
-  return SEVERITY_RANK[s] ?? 0;
 }
 
 // Code unit order, the same on every machine (localeCompare is not).

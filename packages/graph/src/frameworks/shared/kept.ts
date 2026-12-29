@@ -74,8 +74,9 @@ function marker(run: string): string {
   return `${REDACTED.slice(0, -1)}:${createHash("sha256").update(run, "utf8").digest("hex").slice(0, 8)}]`;
 }
 
-// The text with every key-shaped run replaced by its marker.
-function scrub(s: string): string {
+// The text with every key-shaped run, or only those in `only`, replaced by its marker.
+function scrub(s: string, only?: ReadonlySet<string>): string {
+  if (only?.size === 0) return s;
   let out = "";
   let i = 0;
   while (i < s.length) {
@@ -87,7 +88,7 @@ function scrub(s: string): string {
     let j = i;
     while (j < s.length && isTokenChar(s.charCodeAt(j))) j++;
     const run = s.slice(i, j);
-    out += keyShaped(run) ? marker(run) : run;
+    out += (only ? only.has(run) : keyShaped(run)) ? marker(run) : run;
     i = j;
   }
   return out;
@@ -119,15 +120,45 @@ function decoded(s: string): string {
 // longer than MAX_KEPT or its percent-decoded form holds a key.
 export function keptText(s: string): string | null {
   if (s.length > MAX_KEPT) return null;
-  if (s.includes("%") && scrub(decoded(s)) !== decoded(s)) return null;
+  if (hidesKey(s)) return null;
   return scrub(s);
+}
+
+// Whether the percent-decoded form of the text holds a key the text itself
+// does not show (`ghp%5F...`).
+export function hidesKey(s: string): boolean {
+  return s.includes("%") && scrub(decoded(s)) !== decoded(s);
+}
+
+// A whole text replaced by one marker that names it by its hash, for a line
+// of source whose encoded form hides a key.
+export function redactedWhole(s: string): string {
+  return marker(s);
 }
 
 // A name of the repository (a file path, a template's name under its
 // folder) in the form a kept string has, so the two compare: equal exactly
-// when the kept string was kept from this name.
-export function keptName(s: string): string {
-  return scrub(s);
+// when the kept string was kept from this name. With `only`, just the runs
+// it holds are replaced.
+export function keptName(s: string, only?: ReadonlySet<string>): string {
+  return scrub(s, only);
+}
+
+// The key-shaped runs of a text written on the lines `at` accepts.
+export function keysAt(text: string, at: (line: number) => boolean): Set<string> {
+  const keys = new Set<string>();
+  let line = 1;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c === 10) line++;
+    if (!isTokenChar(c)) continue;
+    let j = i;
+    while (j < text.length && isTokenChar(text.charCodeAt(j))) j++;
+    const run = text.slice(i, j);
+    if (keyShaped(run) && at(line)) keys.add(run);
+    i = j - 1;
+  }
+  return keys;
 }
 
 // A value assembled from kept pieces, such as a route path a concatenation
@@ -271,6 +302,33 @@ function shapeLater(form: PathForm, s: string): { text: string; stop: boolean } 
 export const routePathText = keptShape((s) => shapeFirst("route", s)?.text ?? null);
 export const requestPathText = keptShape((s) => shapeFirst("request", s)?.text ?? null);
 export const eitherPathText = keptShape((s) => shapeFirst("either", s)?.text ?? null);
+
+// A short, path-shaped constant exported or shared across files (Express
+// exported constants, Go package constants): must start with a single "/",
+// stay within 100 characters, hold only path characters, and pass eitherPathText
+// unchanged so nothing is cut or redacted.
+export function sharedPathText(s: string): string | null {
+  if (s.length === 0 || s.length > 100) return null;
+  if (s[0] !== "/" || s[1] === "/") return null;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    const ok =
+      (c >= 48 && c <= 57) ||
+      (c >= 65 && c <= 90) ||
+      (c >= 97 && c <= 122) ||
+      c === 47 ||
+      c === 58 ||
+      c === 95 ||
+      c === 45 ||
+      c === 46 ||
+      c === 42 ||
+      c === 123 ||
+      c === 125 ||
+      c === 36;
+    if (!ok) return null;
+  }
+  return eitherPathText(s) === s ? s : null;
+}
 // A later piece of a path in a form, kept by the rule (a constant the
 // piece names, such as the `v1` of `"/" + VERSION`).
 export const routeSegmentText = keptShape((s) => shapeLater("route", s)?.text ?? null);

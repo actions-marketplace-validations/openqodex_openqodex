@@ -150,7 +150,7 @@ describe("the change over the admitted paths", () => {
     const head = git(dir, "rev-parse", "HEAD");
     const { change } = await getAdmittedTreeChange({ repoRoot: dir, baseRef: "main", baseSha: base, headSha: head, exclude: [], admit: scoped([]) });
     expect(change.files.map((f) => f.path)).toEqual([name]);
-    expect(change.deletionPoints.get(name)).toEqual([{ after: 2, lines: 1, anchors: [2, 3] }]);
+    expect(change.deletionPoints.get(name)).toEqual([{ after: 2, lines: 1, oldStart: 3, anchors: [2, 3] }]);
   });
 
   it("5. no .gitattributes decides how an admitted file is diffed: not the clone's work tree or info/attributes, and not either commit's", async () => {
@@ -189,5 +189,17 @@ describe("the change over the admitted paths", () => {
     const { change, renamedIn } = await getAdmittedTreeChange({ repoRoot: copy, baseRef: "main", baseSha: r.base, headSha: r.head, exclude: ["**/generated/**"], admit: scoped(["**/generated/**"]) });
     expect(renamedIn).toEqual(["services/api/same.ts"]);
     expect(change.files.find((f) => f.path === "services/api/moved.ts")?.status).toBe("added");
+  });
+});
+
+describe("the identity-only admitted change", () => {
+  it("forwards idOnly, so no patch is retained and no coverage is built", async () => {
+    const r = repo();
+    const args = { repoRoot: r.dir, baseRef: "main", baseSha: r.base, headSha: r.head, exclude: ["**/generated/**"] };
+    const plain = await getTreeChange({ ...args, idOnly: true });
+    const { change } = await getAdmittedTreeChange({ ...args, admit: () => true, idOnly: true });
+    expect(change.id).toBe(plain.id);
+    expect(change.files).toEqual([]);
+    expect(change.diffs ?? []).toEqual([]);
   });
 });

@@ -52,6 +52,7 @@ import type { Scratch } from "../scratch.js";
 import type { Adapter } from "./index.js";
 import { withOwnedConfig } from "./owned-config.js";
 import { parse as parseToml } from "smol-toml";
+import { setDependencyFact } from "./osv-scanner.js";
 import { readRepoFile, repoFileOrReason, scannerInput } from "./read.js";
 import { suchAs } from "./words.js";
 
@@ -220,13 +221,13 @@ export async function runCargoDeny(args: { repoDir: string; changedPaths: string
     }
     projects.push({ lock, folder, manifest: checked.path });
   }
-  if (projects.length === 0) return notes.length > 0 ? { findings: [], error: [...notes, ...held].join("; ").slice(0, 300) } : { findings: [], error: null, skipped: held.join("; ").slice(0, 300) };
+  if (projects.length === 0) return notes.length > 0 ? { findings: [], error: [...notes, ...held].join("; ") } : { findings: [], error: null, skipped: held.join("; ") };
 
   let dbRoot: string;
   try {
     dbRoot = databaseRoot(args.scratch);
   } catch (err) {
-    return { findings: [], error: `cannot make the advisory database folder: ${err instanceof Error ? err.message : String(err)}`.slice(0, 300) };
+    return { findings: [], error: `cannot make the advisory database folder: ${err instanceof Error ? err.message : String(err)}` };
   }
   // git never looks above the database folder for a repository, so a
   // database folder left broken can never make it act on another one.
@@ -280,15 +281,15 @@ export async function runCargoDeny(args: { repoDir: string; changedPaths: string
           // Unreadable: its findings land on line 1.
         }
         const parsed = parseCargoDenyOutput(checked.stderr, { lockPath: project.lock, lockText });
-        if (parsed.failure !== null) notes.push(`${project.lock}: ${parsed.failure}`);
+        if (parsed.failure !== null) notes.push(parsed.failure);
         out.push(...parsed.findings);
       }
       return out;
     });
-    return notes.length > 0 ? { findings, error: [...notes, ...held].join("; ").slice(0, 300) } : { findings, error: null, note: held.length > 0 ? held.join("; ").slice(0, 300) : null };
+    return notes.length > 0 ? { findings, error: [...notes, ...held].join("; ") } : { findings, error: null, note: held.length > 0 ? held.join("; ") : null };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    return { findings: [], error: message.slice(0, 300) };
+    return { findings: [], error: message };
   }
 }
 
@@ -406,7 +407,7 @@ export function parseCargoDenyOutput(
     const message = id
       ? `${crate}: ${id}${aliases.length > 0 ? ` (${aliases.slice(0, 3).join(", ")})` : ""}. ${title.replace(/\.?$/, ".")}${solution ? ` ${solution}` : ""}`
       : `${crate}: ${title}${source ? ` (${source})` : ""}`;
-    findings.push({
+    const finding: StaticFinding = {
       source: "cargo-deny",
       ruleId: id || code,
       filePath: opts.lockPath,
@@ -415,10 +416,18 @@ export function parseCargoDenyOutput(
       severity,
       message: trimMessage(message),
       reference: id ? `https://rustsec.org/advisories/${encodeURIComponent(id)}` : `https://embarkstudios.github.io/cargo-deny/checks/sources/diags.html#${code}`,
-    });
+    };
+    if (id && name) {
+      setDependencyFact(finding, {
+        name,
+        version,
+        ...(aliases.length > 0 ? { aliases } : {}),
+      });
+    }
+    findings.push(finding);
   }
   const failure = logError(stderr) ?? (summary ? null : "cargo-deny printed no result");
-  return { findings, failure };
+  return { findings, failure: failure === null ? null : `cargo-deny stopped on ${opts.lockPath}: ${failure}` };
 }
 
 function trimMessage(m: string): string {

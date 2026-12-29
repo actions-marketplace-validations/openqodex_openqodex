@@ -98,7 +98,7 @@ export const CLAUDE = "claude-graph-on";
 export const REGISTRY_ANSWER = readJson(join(FIXTURES, "registry-openqodex-0.12.0.json"));
 export const RELEASE = REGISTRY_ANSWER.version;
 export const PACKAGE = { spec: `npm:${RELEASE}`, name: "openqodex", version: RELEASE, sha256: REGISTRY_ANSWER.tarballSha256, integrity: REGISTRY_ANSWER.dist.integrity, bytes: REGISTRY_ANSWER.tarballBytes, registryIntegrity: REGISTRY_ANSWER.dist.integrity };
-const BUILD = { commit: null, short: null, dirty: null, cliVersion: RELEASE };
+const BUILD = { package: PACKAGE.spec, commit: null, short: `v${RELEASE}`, dirty: null, cliVersion: RELEASE, bundleHash: "b".repeat(64), harness: "a".repeat(40), harnessDirty: false };
 /** The registry as the tests ask it: the saved answer for RELEASE, and a 404 for any other version. */
 export const savedRegistry = async (version) => {
   if (version === RELEASE) return structuredClone(REGISTRY_ANSWER);
@@ -137,7 +137,7 @@ export async function savedRun(ctx, { plan, configs = [MODEL], repeat = 1, setti
       const result = { code: 0, signal: null, wallMs: 90_000 };
       const attempt = (n, rep) => {
         const dir = attemptDir(out, job, n);
-        write(join(dir, "sample.json"), JSON.stringify(sampleRecord({ job, attempt: n, result, report: rep, who: null, startedAt: "2026-10-11T10:00:00.000Z", failure: rep ? null : { cause: "no report.json" }, stopped: null })));
+        write(join(dir, "sample.json"), JSON.stringify(sampleRecord({ usageRecord: { calls: [{ model: "claude-opus-5-5" }] }, job, attempt: n, result, report: rep, who: null, startedAt: "2026-10-11T10:00:00.000Z", failure: rep ? null : { cause: "no report.json" }, stopped: null })));
         if (rep) write(join(dir, "report", "report.json"), JSON.stringify(rep));
       };
       if (saved === "failed") attempt(1, null);
@@ -189,7 +189,8 @@ export async function fakeProvider() {
     req.on("data", (c) => (body += c));
     req.on("end", () => {
       const request = JSON.parse(body);
-      const { kind, content } = answer(request.messages?.[0]?.content ?? "", request.messages?.[1]?.content ?? "");
+      const isProbe = request.messages?.length === 1 && request.messages[0]?.content === "Reply yes.";
+      const { kind, content } = isProbe ? { kind: "probe", content: "yes" } : answer(request.messages?.[0]?.content ?? "", request.messages?.[1]?.content ?? "");
       seen.push({ kind, path: req.url, authorization: req.headers.authorization ?? null, apiKey: req.headers["api-key"] ?? null, model: request.model, temperature: request.temperature });
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ id: "x", object: "chat.completion", created: 0, model: request.model, choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } }));

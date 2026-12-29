@@ -15,15 +15,26 @@
 //      reported as "timeout".
 //   7. Output past the cap is not reported as "overflow".
 //   8. Arguments go through a shell, so a ";" or "$(...)" in one runs.
+//   9. A process ended by a signal execTool did not send is reported without
+//      the signal and its stderr, so a crash and an outside kill read alike.
 //  10. A child that ignores SIGTERM keeps execTool pending past its deadline.
 //  11. A whole-repo file list is passed to one process, which fails with
 //      E2BIG and loses every finding; or the chunks drop, repeat or reorder
 //      a file when their results are merged.
+//  12. Spawned scanner processes run at normal priority instead of
+//      PRIORITY_BELOW_NORMAL.
+//  13. An os.setPriority error (EPERM on restricted containers or ESRCH on
+//      a fast-exiting process) fails or rejects execTool.
+//  14. Files that pass the output limit only together lose their results.
+//  15. A file that passes the limit alone stops the files after it from being
+//      scanned, or is not named; or only the first of several is named.
+//  16. A crash after such a file hides that file's name, or the run goes on.
 
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { ARG_BUDGET_BYTES, execTool, runInChunks, scannerEnv } from "./exec.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ARG_BUDGET_BYTES, describeFailure, execTool, runInChunks, scanBudgetMs, scannerEnv, stderrTail, throwIfFailed } from "./exec.js";
+import { semgrepBudgetMs } from "./adapters/semgrep.js";
 
 const NODE = process.execPath;
 const opts = (over: Partial<{ timeoutMs: number; maxBytes: number; env: Record<string, string> }> = {}) => ({
@@ -35,6 +46,7 @@ const opts = (over: Partial<{ timeoutMs: number; maxBytes: number; env: Record<s
 
 const saved = { ...process.env };
 afterEach(() => {
+  vi.restoreAllMocks();
   for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
   Object.assign(process.env, saved);
 });
@@ -101,6 +113,14 @@ describe("execTool", () => {
     expect(out.env.EXTRA_ONE).toBe("1");
   });
 
+  it("names the signal that ended a process and its last stderr (9)", async () => {
+    const outside = await execTool(NODE, ["-e", "process.kill(process.pid, 'SIGKILL')"], opts());
+    expect(outside).toMatchObject({ failure: "killed", signal: "SIGKILL", exitCode: null });
+    expect(describeFailure("tool", outside, 10_000)).toBe("tool was killed by SIGKILL");
+    const crash = await execTool(NODE, ["-e", "require('fs').writeSync(2, 'Fatal error: segmentation fault'); process.kill(process.pid, 'SIGSEGV')"], opts());
+    expect(describeFailure("tool", crash, 10_000)).toBe("tool was killed by SIGSEGV: Fatal error: segmentation fault");
+  });
+
   it("stops a child that ignores SIGTERM at the deadline (10)", async () => {
     const started = Date.now();
     const r = await execTool(
@@ -111,6 +131,27 @@ describe("execTool", () => {
     expect(r.failure).toBe("timeout");
     expect(Date.now() - started).toBeLessThan(5_000);
   }, 10_000);
+
+  it("lowers spawned scanner process priority to PRIORITY_BELOW_NORMAL (12)", async () => {
+    const r = await execTool(
+      NODE,
+      ["-e", "setTimeout(() => process.stdout.write(String(require('node:os').getPriority())), 50)"],
+      opts(),
+    );
+    expect(r.failure).toBeNull();
+    expect(r.exitCode).toBe(0);
+    expect(Number(r.stdout.trim())).toBeGreaterThanOrEqual(os.constants.priority.PRIORITY_BELOW_NORMAL);
+  });
+
+  it("ignores os.setPriority failures and still completes the scan (13)", async () => {
+    const spy = vi.spyOn(os, "setPriority").mockImplementation(() => {
+      throw Object.assign(new Error("operation not permitted"), { code: "EPERM" });
+    });
+    const r = await execTool(NODE, ["-e", "process.stdout.write('ok')"], opts());
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy.mock.calls[0]?.[1]).toBe(os.constants.priority.PRIORITY_BELOW_NORMAL);
+    expect(r).toMatchObject({ stdout: "ok", exitCode: 0, failure: null });
+  });
 
 });
 
@@ -130,6 +171,52 @@ describe("runInChunks", () => {
   });
 });
 
+describe("runInChunks past the output limit (issue 649)", () => {
+  // Each file is named `<bytes it prints>-<label>`; `crash` ends the process.
+  // Six files of 400 bytes pass the limit together, one of 2000 passes it alone.
+  const small = ["400-a", "400-b", "400-c", "400-d", "400-e", "400-f"];
+  const print = "for (const f of process.argv.slice(1)) { if (f === 'crash') process.kill(process.pid, 'SIGSEGV'); console.log(f.padEnd(parseInt(f) - 1)); }";
+  const scan = async (files: string[]) => {
+    const completed: string[] = [];
+    const started: string[][] = [];
+    const error = await runInChunks(
+      "tool",
+      files,
+      60_000,
+      async (chunk, left) => {
+        started.push(chunk);
+        const r = await execTool(NODE, ["-e", print, "--", ...chunk], opts({ timeoutMs: left, maxBytes: 1000 }));
+        throwIfFailed("tool", r, 60_000);
+        return r.stdout.split("\n").map((line) => line.trim()).filter(Boolean);
+      },
+      completed,
+    ).then(() => null, (err: Error) => err.message);
+    return { completed, error, started };
+  };
+
+  it("reports every file of a group that passes the limit only together (14)", async () => {
+    expect(await scan(small)).toMatchObject({ completed: small, error: null });
+  });
+
+  it.each([
+    ["first", ["2000-x", ...small], "2000-x"],
+    ["in the middle", [...small.slice(0, 3), "2000-x", ...small.slice(3)], "2000-x"],
+    ["last", [...small, "2000-x"], "2000-x"],
+    ["twice", ["2000-x", ...small.slice(0, 2), "2000-y", ...small.slice(2)], "2000-x, 2000-y"],
+  ])("scans every other file, in order, when one passes the limit alone: %s (15)", async (_where, files, named) => {
+    const { completed, error } = await scan(files);
+    expect(completed).toEqual(small);
+    expect(error).toBe(`tool printed more output than the limit allows for ${named}`);
+  });
+
+  it("stops at a crash, keeps what finished and still names the file over the limit (16)", async () => {
+    const { completed, error, started } = await scan(["2000-x", "400-a", "crash", "400-b"]);
+    expect(completed).toEqual(["400-a"]);
+    expect(error).toMatch(/^tool was killed by SIGSEGV.*; tool printed more output than the limit allows for 2000-x$/s);
+    expect(started.at(-1)).toContain("crash");
+  });
+});
+
 // Failure case: a failed tree chunk erases the findings of completed chunks.
 it("keeps completed chunks when a tree chunk times out", async () => {
   const files = ["a".repeat(ARG_BUDGET_BYTES), "b"];
@@ -139,4 +226,40 @@ it("keeps completed chunks when a tree chunk times out", async () => {
     return ["advisory"];
   }, partial)).rejects.toThrow("tree timed out");
   expect(partial).toEqual(["advisory"]);
+});
+
+describe("scanBudgetMs and semgrepBudgetMs (issue 403)", () => {
+  it("scales timeout with file count and caps at maxMs", () => {
+    expect(scanBudgetMs(60_000, 0, 100, 900_000)).toBe(60_000);
+    expect(scanBudgetMs(60_000, 10, 100, 900_000)).toBe(61_000);
+    expect(scanBudgetMs(60_000, 20_000, 100, 900_000)).toBe(900_000);
+    // Measured on this repo: 4,096 files took 66.4s on a 15-core machine.
+    expect(semgrepBudgetMs(4_096)).toBeGreaterThan(66_400);
+    expect(semgrepBudgetMs(1)).toBeLessThan(65_000);
+  });
+
+  it("completes three slow chunks when runInChunks uses scanBudgetMs", async () => {
+    const files = [
+      "a".repeat(ARG_BUDGET_BYTES),
+      "b".repeat(ARG_BUDGET_BYTES),
+      "c".repeat(ARG_BUDGET_BYTES),
+    ];
+    const baseMs = 200;
+    const budget = scanBudgetMs(baseMs, files.length, 400, 10_000);
+    const out = await runInChunks("sleep", files, budget, async (chunk, left) => {
+      const r = await execTool(NODE, ["-e", "setTimeout(() => process.stdout.write('ok'), 120)"], opts({ timeoutMs: left }));
+      expect(r.failure).toBeNull();
+      return chunk;
+    });
+    expect(out).toEqual(files);
+  });
+});
+
+describe("stderrTail", () => {
+  const tail = (stderr: string) => stderrTail({ stdout: "", stderr, exitCode: 2, failure: null });
+  it("keeps full trimmed stderr so the runner can hide checkout paths and redact secrets before clipping", () => {
+    expect(tail("  ruff failed: bad config \n")).toBe("ruff failed: bad config");
+    const long = "prefix " + "x".repeat(500) + " Cause: missing.toml";
+    expect(tail(`  ${long}\n`)).toBe(long);
+  });
 });

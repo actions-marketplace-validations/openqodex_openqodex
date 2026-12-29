@@ -116,8 +116,10 @@ export const TEST_ONLY_KINDS = ["maintainability", "style"];
 // `testOnly: false` (a real pull request) skips it.
 export function classify(finding, spec, { testOnly = true } = {}) {
   const file = normPath(finding.file_path);
-  const start = finding.line_number;
+  const start = finding.line_number ?? null;
   const end = Math.max(finding.line_end ?? start, start);
+  // A finding with no line number names no place, so no location is its own.
+  const off = (lines) => (start === null ? Infinity : gap(start, end, lines));
   const text = findingText(finding);
   const bugs = spec.bugs ?? [];
 
@@ -126,11 +128,11 @@ export function classify(finding, spec, { testOnly = true } = {}) {
   }
 
   const extras = spec.extras ?? [];
-  const at = extras.findIndex((x) => normPath(x.file) === file && gap(start, end, x.lines) === 0 && names(x.mentions, text) && (!x.kind || x.kind.includes(finding.category)));
+  const at = extras.findIndex((x) => normPath(x.file) === file && off(x.lines) === 0 && names(x.mentions, text) && (!x.kind || x.kind.includes(finding.category)));
   if (at !== -1) return { outcome: "accepted", why: extras[at].why, extra: at };
 
   const dist = (bug) => {
-    const ds = locations(bug).filter((l) => l.file === file).map((l) => gap(start, end, l.lines));
+    const ds = locations(bug).filter((l) => l.file === file).map((l) => off(l.lines));
     return ds.length === 0 ? null : Math.min(...ds);
   };
   const kindOk = (bug) => kindsOf(bug).includes(finding.category);
@@ -421,6 +423,15 @@ export function groupBy(samples, key) {
   return out;
 }
 
+// Whether a run's reviewers got the case's title and body, each setting
+// once: the control always does; OpenQodex only with --intent on, and a run
+// made before --intent existed is off.
+function intentOf(m) {
+  const flag = m.review?.intent ?? "off";
+  const names = Object.keys(m.reviewers ?? (m.reviewer ? { [m.reviewer.name]: m.reviewer } : {}));
+  return [...new Set(names.length > 0 ? names.map((n) => (n === "control" ? "on" : flag)) : [flag])].sort();
+}
+
 // What differs between two runs other than the build: printed above any
 // comparison so a model change is not read as a product change.
 export function runDifferences(a, b) {
@@ -434,6 +445,11 @@ export function runDifferences(a, b) {
   same("machine", a.machine, b.machine);
   same("concurrency", a.concurrency, b.concurrency);
   same("reviewer web access", a.review?.web, b.review?.web);
+  same("stated intent (the case's title and body given to the reviewer)", intentOf(a), intentOf(b));
+  // None: each case's review.stages decided, as before the flag.
+  same("review mode (--stages)", a.review?.stages ?? null, b.review?.stages ?? null);
+  // None: the reviewer's default effort applied, as before the flag.
+  same("reviewer effort (--reviewer-effort)", a.review?.effort ?? null, b.review?.effort ?? null);
   same("review timeout in seconds", a.review?.timeoutSeconds, b.review?.timeoutSeconds);
   same("cases", [...(a.cases ?? [])].sort(), [...(b.cases ?? [])].sort());
   same("repeats", a.repeat, b.repeat);
@@ -603,7 +619,32 @@ export function regressions(oldSamples, newSamples) {
 //     export sees it like a finding. A report without the field, or with an
 //     empty list, scores exactly as under version 9.
 // Rules version 12: possible issues are shown and judged with tier possible.
-export const RULES_VERSION = 12;
+// Failure list, written before the code (issue 284):
+// 45. A review whose only output is a network error scores as a review and
+//     its error text reaches a judge: reviewHealth() reads each first
+//     attempt's saved evidence once (reviewPopulation), and an unhealthy one
+//     (an "API Error" body, a run stopped before it completed, a missing or
+//     mixed model identity, a model review with zero tokens) credits no
+//     finding, builds no board comment and counts as failed. It stays in the
+//     denominator as a miss. A scanner-only sample has no model and no tokens
+//     to check.
+// Rules version 13: a health result on every review, gated at every scorer.
+// Rules version 14: a healthy native control takes its status from its sample row and earns no clean pass without a report; a run that scores nothing has no f1.
+// Rules version 15 reads a finding with no line number the same way
+// whichever of null or undefined it is written as. Failure list, written
+// before the code:
+// 46. A finding's missing line number is read as line 0 when it is null, so
+//     it matches only a truth item starting at line 1, but as any line when
+//     it is undefined, so it matches any truth item in its file: lineMatches
+//     (AACR's line rule) now reads either as "no line", matching any truth
+//     location in the finding's file, the same way AACR-Bench's own
+//     evaluator reads a comment with no line.
+// 47. The same missing line decides whether a finding is credited: written
+//     undefined, it hit any bug or side issue of its file that its words
+//     named; written null, it hit none and could be a near miss of one at the
+//     top of the file. classify() now never credits a finding that names no
+//     line, and locationMatch reads it as the whole file, as lineMatches does.
+export const RULES_VERSION = 15;
 export const AACR_LINE_K = 1;
 // The order classify() tries the rules in; the first that holds decides.
 export const OUTCOME_ORDER = ["test-gap", "accepted", "hit", "wrong-kind", "near", "false"];
@@ -635,6 +676,7 @@ export const originOf = (suite) => ORIGINS[suite ?? "planted"] ?? null;
 // Register authored suites separately from the frozen scoring rules.
 // Their case hashes identify the fixtures; they use the same planted rules.
 ORIGINS.conventions = "planted";
+ORIGINS["doc-drift"] = "planted";
 
 const sha256 = (text) => createHash("sha256").update(text).digest("hex");
 export const jobIdOf = (caseId, config, repeat) => `${caseId}/${config}/${repeat}`;
@@ -678,11 +720,12 @@ export function issueKey(f) {
 // The truth item an unlisted finding sits on by AACR's line rule (the same
 // file and side, lines overlapping or at most `k` apart), nearest first,
 // then in truth order: a location match, never evidence that the finding is
-// that issue. Null when it sits on none.
+// that issue. A finding with no line number reads as the whole file, as in
+// lineMatches. Null when it sits on none.
 export function locationMatch(f, spec, k = AACR_LINE_K) {
   const end = Math.max(f.end ?? f.line, f.line);
   const near = (spec.bugs ?? [])
-    .map((t, order) => ({ t, order, d: Math.min(Infinity, ...locations(t).filter((l) => l.file === f.file && (f.side ?? "right") === (t.side ?? "right")).map((l) => gap(f.line, end, l.lines))) }))
+    .map((t, order) => ({ t, order, d: Math.min(Infinity, ...locations(t).filter((l) => l.file === f.file && (f.side ?? "right") === (t.side ?? "right")).map((l) => ((f.line ?? null) === null ? 0 : gap(f.line, end, l.lines)))) }))
     .filter(({ t, d }) => t.valid !== false && d <= k)
     .sort((a, b) => a.d - b.d || a.order - b.order);
   return near.length === 0 ? null : near[0].t.id;
@@ -721,11 +764,14 @@ export function asksOf(f) {
 
 // AACR's line rule (L1), as a location diagnostic: a finding matches a truth
 // item on the same side of the same file when their lines overlap or lie at
-// most `k` lines apart. Greedy in truth order, then finding order; each takes
-// at most one of the other. knownNoise counts the findings that match only
-// rejected truth (valid: false).
+// most `k` lines apart. A finding with no line number (`null` or `undefined`)
+// reads as the whole file, as AACR-Bench's own evaluator does, so it matches
+// any location in that file. Greedy in truth order, then finding order; each
+// takes at most one of the other. knownNoise counts the findings that match
+// only rejected truth (valid: false).
 export function lineMatches(findings, truth, k = AACR_LINE_K) {
-  const near = (f, t) => (f.side ?? "right") === (t.side ?? "right") && locations(t).some((l) => l.file === f.file && gap(f.line, Math.max(f.end ?? f.line, f.line), l.lines) <= k);
+  const hasLine = (f) => f.line !== null && f.line !== undefined;
+  const near = (f, t) => (f.side ?? "right") === (t.side ?? "right") && locations(t).some((l) => l.file === f.file && (!hasLine(f) || gap(f.line, Math.max(f.end ?? f.line, f.line), l.lines) <= k));
   const positive = truth.filter((t) => t.valid !== false);
   const rejected = truth.filter((t) => t.valid === false);
   const used = new Set();
@@ -934,13 +980,54 @@ export function population(manifest, attempts) {
   return { from, jobs: out, retries: attempts.filter((a) => a.attempt > 1), unplanned: attempts.filter((a) => a.attempt === 1 && !planned.has(key(a))), problems };
 }
 
+// Whether a saved review is evidence of a review, from its sample record
+// (`row`) and report: { ok: true } or { ok: false, reason }. Identity counts
+// only where the reviewer records it (modelStatus, or a model review's
+// servedModels); a reviewer whose record names no model (codex, older
+// samples) is not judged on it. A scanner-only sample (no reviewer) is
+// never judged on tokens. A stopped run marks only a review that did not
+// complete: a model review that finished before the halt is whole.
+// The "API Error" body check is Claude Code's: only the native control
+// (lib/claude-control.mjs) saves a nativeBody, and Claude Code prints
+// "API Error:" there when its call fails. Codex, the model reviewers and
+// the OpenQodex CLI save no body; a failed call of theirs shows as a
+// failed sample or a record that names no model.
+export function reviewHealth(row, report = null) {
+  if (row === null || typeof row !== "object") return { ok: true };
+  const body = typeof row.nativeBody === "string" ? row.nativeBody.trimStart() : "";
+  // The reason may reach an index entry, so an em dash becomes a comma there (the scrub).
+  if (body.startsWith("API Error")) return { ok: false, reason: `its body is an API error: ${body.split("\n")[0].slice(0, 200).replace(/\s*\u2014\s*/g, ", ")}` };
+  if (typeof row.stopped === "string" && row.stopped !== "" && row.status !== "complete") return { ok: false, reason: `the run stopped while it ran: ${row.stopped}` };
+  const served = Array.isArray(row.servedModels) ? row.servedModels : null;
+  if (row.modelStatus === "none" || (row.modelStatus === undefined && served?.length === 0)) return { ok: false, reason: "its record names no model" };
+  if (row.modelStatus === "mixed" || (row.modelStatus === undefined && served?.length > 1)) return { ok: false, reason: `its record names more than one model: ${(row.models ?? served ?? []).join(", ")}` };
+  const usage = row.usage ?? report?.completion?.reviewer?.usage ?? null;
+  const tokens = [usage?.input_tokens, usage?.output_tokens];
+  if (typeof row.reviewer === "string" && row.reviewer !== "" && tokens.every((n) => typeof n === "number" && Number.isFinite(n)) && tokens[0] + tokens[1] === 0) return { ok: false, reason: "its usage record has zero tokens" };
+  return { ok: true };
+}
+
+// The population the review scorers read: population() with each job's
+// health computed once. A job with no attempt has no review to judge.
+export function reviewPopulation(manifest, attempts) {
+  const pop = population(manifest, attempts);
+  return { ...pop, jobs: pop.jobs.map((j) => ({ ...j, health: j.first === null ? { ok: false, reason: "it never started" } : reviewHealth(j.first.row, j.first.report) })) };
+}
+
 // One planned job, scored from its first attempt: `report`, `brief` and
 // `scan` are that attempt's (null when it wrote none), and `started` is
 // false for a job with no attempt. `origin` is the kind of case (originOf),
-// and `rulings` the rulings in force (lib/rulings.mjs resolveRulings).
-export function scoreJob({ job, spec, report = null, brief = null, scan = null, row = {}, origin = "planted", started = true, rulings = resolveRulings([]) }) {
+// and `rulings` the rulings in force (lib/rulings.mjs resolveRulings). An
+// unhealthy review (job.health) is scored as one that wrote no report.
+export function scoreJob({ job, spec, report: saved = null, brief = null, scan = null, row = {}, origin = "planted", started = true, rulings = resolveRulings([]) }) {
+  const health = started ? (job.health?.ok === false ? job.health : reviewHealth(row, saved)) : { ok: false };
+  const report = !started || health.ok === false ? null : saved;
   const planted = origin === "planted";
   const base = scoreSample({ spec, report, brief, row: { ...row, config: job.config, repeat: job.repeat, attempt: 1 }, testOnly: planted });
+  // A native control attempt saves its sample row and no report.json: when
+  // healthy, the row's own status is the review's status, not the "failed"
+  // the missing report reads as.
+  if (row?.reviewer === "control" && health.ok && typeof row.status === "string") base.status = row.status;
   const shown = shownFindings(report);
   const places = scannerPlaces(scan);
   const raised = new Set(base.findings.map((f) => f.raised).filter((id) => typeof id === "string"));
@@ -991,8 +1078,8 @@ export function scoreJob({ job, spec, report = null, brief = null, scan = null, 
     status: started ? base.status : "unstarted",
     bugs,
     findings,
-    // A clean change passes only a review that completed with no shown finding at all.
-    controls: spec.clean ? { hit: base.status === "complete" && findings.length === 0 ? 1 : 0, of: 1 } : ratio(),
+    // A clean change passes only a review that completed with a report and no shown finding at all.
+    controls: spec.clean ? { hit: report !== null && base.status === "complete" && findings.length === 0 ? 1 : 0, of: 1 } : ratio(),
     issueRecall: { all: recallOf(bugs), criticalMajor: recallOf(bugs.filter((b) => b.severity === "critical" || b.severity === "major")) },
     precision: counted(inPrecision.map((f) => treatment(f.outcome))),
     issues: counted([...issues.values()]),
@@ -1057,7 +1144,7 @@ export function summarizeJobs(jobs, retries = []) {
     precision: { lower, upper: { hit: correct + unresolved, of: displayed }, unresolved },
     uniqueIssuePrecision: { lower: { hit: issuesCorrect, of: distinct }, upper: { hit: issuesCorrect + issuesUnresolved, of: distinct } },
     redundancy: { hit: displayed - distinct, of: displayed },
-    f1: p + r === 0 ? 0 : (2 * p * r) / (p + r),
+    f1: displayed === 0 || recall.of === 0 ? null : p + r === 0 ? 0 : (2 * p * r) / (p + r),
     cleanFindingsPerCase: { findings: sum(clean, (j) => j.precision.of), cases: clean.length },
     controls: total((j) => j.controls),
     location: { label: LOCATION_LABEL, precision: { hit: matches, of: generated }, recall: { hit: matches, of: expected }, matches, generated, expected, knownNoise: sum(jobs, (j) => j.location.knownNoise) },
@@ -1090,7 +1177,7 @@ export function scoreAttempts({ manifest, attempts, specs, decisions = [], peopl
   const suite = manifest.suite ?? "planted";
   const origin = originOf(suite);
   if (origin === null) throw new Error(`the run names the suite ${suite}, which the scorer does not know`);
-  const pop = population(manifest, attempts);
+  const pop = reviewPopulation(manifest, attempts);
   if (pop.problems.length > 0) throw new Error(`the run's samples do not match its plan:\n${pop.problems.join("\n")}`);
   const rulings = resolveRulings(decisions, people);
   // The version of each case's spec, which a ruling on one of its truth items names.
@@ -1325,6 +1412,8 @@ const RULES_BLOCK = {
   usage: "A review's cost and tokens are its laptop completion record's usage; a model review's, whose completion record holds none, are its sample record's usage, the library's totals over every model call. No rule reads them.",
   // Version 8.
   specVersion: "A bug ruling and a match ruling (same-issue, different-issue) name the spec version they judged as specHash, the sha256 of the spec's JSON with every object's keys sorted, and apply only to a job whose case is scored against a spec with that hash, the run's own copy or the one --specs names; a line that names none applies to no version and is listed as ignored. A same-issue ruling may name a truth item the finding does not sit on by the location rule: queue.mjs decide records it only when the finding is on a line the change added in a file of that item, and it scores as any same-issue ruling.",
+  // Version 13.
+  health: "Each first attempt has a health result from its saved evidence: unhealthy when its body starts with API Error, when the run stopped before it completed, when its record names no model or more than one (only where the reviewer records the model), or when a model review's usage has zero tokens. An unhealthy review is failed: it credits no finding and misses every truth item of its case.",
   code: ruleCodeHash(),
 };
 export const RULES = Object.freeze({ ...RULES_BLOCK, hash: rulesHash(RULES_BLOCK) });
@@ -1382,11 +1471,17 @@ export const MARTIAN_LABEL = "Martian's offline board, read back. official, cand
 export const MARTIAN_VERDICTS = ["match", "no-match"];
 // What Martian's judge reads of a finding.
 export const JUDGE_FIELDS = ["title", "problem", "consequence", "fix"];
+export const UNRESOLVED_POSSIBLE_NOTE = "verifier could not disprove or confirm";
+const UNRESOLVED_POSSIBLE_JUDGE_FIELDS = ["title", "problem"];
+
+// Unresolved possible items (verifier could not disprove or confirm) leave
+// consequence and fix blank by design (packages/review/src/stages.ts).
+export const isUnresolvedPossible = (f) => f?.tier === "possible" && Array.isArray(f?.notes) && f.notes.includes(UNRESOLVED_POSSIBLE_NOTE);
 
 // Re-exported by board-reviews for converters and native readback alike.
 export const nativeFindingId = (caseId, config, repeat, nativeBody) => createHash("sha256").update(JSON.stringify({ caseId, config, repeat, attempt: 1, nativeBody })).digest("hex");
 
-export const judgeFieldsMissing = (f) => JUDGE_FIELDS.filter((k) => typeof f?.[k] !== "string" || f[k].trim() === "");
+export const judgeFieldsMissing = (f) => (isUnresolvedPossible(f) ? UNRESOLVED_POSSIBLE_JUDGE_FIELDS : JUDGE_FIELDS).filter((k) => typeof f?.[k] !== "string" || f[k].trim() === "");
 const lackingLines = (findings) =>
   findings
     .map((f) => ({ f, missing: judgeFieldsMissing(f) }))
@@ -1395,9 +1490,22 @@ const lackingLines = (findings) =>
 
 // One saved review's findings as Martian's judge reads them, in report
 // order, each with its identity and severity. A finding without a title,
-// problem, consequence or fix is refused, never sent.
+// problem, consequence or fix is refused, never sent, except an unresolved
+// possible item, which requires title and problem only.
 export function martianFindings(caseId, report) {
-  const out = shownFindings(report).map((f, index) => ({ findingId: findingId(caseId, f), caseId, index, severity: f.severity ?? null, category: f.category ?? null, tier: f.tier ?? "finding", title: f.title, problem: f.problem, consequence: f.consequence, fix: f.fix }));
+  const out = shownFindings(report).map((f, index) => ({
+    findingId: findingId(caseId, f),
+    caseId,
+    index,
+    severity: f.severity ?? null,
+    category: f.category ?? null,
+    tier: f.tier ?? "finding",
+    title: f.title,
+    problem: f.problem,
+    consequence: f.consequence,
+    fix: f.fix,
+    ...(Array.isArray(f.notes) && f.notes.length > 0 ? { notes: [...f.notes] } : {}),
+  }));
   const lacking = lackingLines(out);
   if (lacking.length > 0) throw new Error(`these findings cannot be saved for Martian's judge, which reads title, problem, consequence and fix:\n${lacking.join("\n")}`);
   return out;

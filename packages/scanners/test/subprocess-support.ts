@@ -1,7 +1,8 @@
-// What the real-binary adapter checks share: the scanner home they install
-// into, one scan of a tiny planted repo, and a proxy that logs every host a
-// scanner opens a connection to. Run by the end-to-end config, not the unit
-// config: tests/e2e/adapters.test.ts imports every *.subprocess.test.ts here.
+// What the real-binary adapter checks share: the per-file isolated scanner
+// home linked to the shared built-in tools, one scan of a tiny planted repo,
+// and a proxy that logs every host a scanner opens a connection to. Run by
+// the end-to-end config, not the unit config.
+import { makeLineSet } from "../../../tests/line-set.mjs";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -9,14 +10,17 @@ import { dirname, join } from "node:path";
 import { parseConfig } from "@openqodex/core";
 import type { BuiltinScanner } from "@openqodex/core";
 import { createToolResolver, runScanners } from "@openqodex/scanners";
-import { cacheFolder, tempDir } from "../../../tests/temp-dirs.mjs";
+import { isolatedOqHome, toolsHome } from "../../../tests/e2e/support.js";
+import { tempDir } from "../../../tests/temp-dirs.mjs";
 
-// The scanner home the end-to-end setup filled with this build's
-// `doctor --install --all-scanners`, kept between runs outside the run's own
-// temp folder; OPENQODEX_E2E_HOME names another one so filled. Each file
-// that imports this one removes the temp folders it made, the user home
-// below included, with afterAll(removeTempDirs) (tests/temp-dirs.mjs).
-process.env.OPENQODEX_HOME = process.env.OPENQODEX_E2E_HOME ?? cacheFolder("openqodex-e2e-home");
+export { toolsHome };
+export const installRoot = join(toolsHome, "tools");
+
+// Each subprocess test file gets its own OpenQodex home via isolatedOqHome():
+// finished built-in tools are symlinked, warm scanner caches are copied, and
+// checkouts, trust.json and custom scanners stay completely private. Each file
+// removes its temp folders with afterAll(removeTempDirs) (tests/temp-dirs.mjs).
+process.env.OPENQODEX_HOME = isolatedOqHome("oq-adapter-oqhome-");
 process.env.HOME = tempDir("oq-adapter-user-");
 
 // runtime: the language runtime a scanner needs that this machine may lack,
@@ -45,7 +49,7 @@ export function plant(spec: Case): string {
 // Every line of every planted file counts as changed, as for a new file.
 export async function scan(spec: Case, repo = plant(spec)) {
   const paths = Object.keys(spec.files);
-  const coverage = new Map(paths.map((p) => [p, new Set(readFileSync(join(repo, p), "utf8").split("\n").map((_, i) => i + 1))]));
+  const coverage = new Map(paths.map((p) => [p, makeLineSet(readFileSync(join(repo, p), "utf8").split("\n").map((_, i) => i + 1))]));
   return runScanners({ repoDir: repo, changedPaths: paths, coverage, config: parseConfig("").config, resolveTool: installedOnly(), only: [spec.scanner, ...(spec.also ?? [])] });
 }
 

@@ -58,6 +58,7 @@ import { endpointSecrets } from "../lib/model-env.mjs";
 import { findingId, martianFindings, martianGolden, readMartianEvaluation } from "../lib/score.mjs";
 import { readCase, truthOf } from "../lib/suites.mjs";
 import { convertRun } from "../outside/convert/martian.mjs";
+import { newWave, openWave } from "../lib/wave.mjs";
 import { removeTempDirs, tempDir } from "../../tests/temp-dirs.mjs";
 import { CLAUDE, COMMIT, convertOpts, fakeProvider, finding, FIXTURES, fixturePlan, fixtureReport, GOLDEN, MODEL, PACKAGE, readJson, RELEASE, REPORTS, report, savedRun, suite, write } from "./martian-board-fixture.mjs";
 
@@ -584,9 +585,12 @@ describe("Martian's own pipeline judges the converted fixture", () => {
     const home = tempDir("oq-martian-board-judged-");
     writeFileSync(join(home, "azure.env"), `AZURE_OPENAI_BASE_URL=${provider.base}\nAZURE_OPENAI_KEY=${key}\n`);
     chmodSync(join(home, "azure.env"), 0o600);
-    const env = { ...process.env, OPENQODEX_BENCH_MODEL_ENV: join(home, "azure.env"), OPENQODEX_BENCH_ACCESS_LOG: opts.accessLog, TMPDIR: home, NO_PROXY: "127.0.0.1,localhost", no_proxy: "127.0.0.1,localhost" };
+    // The judging pays a model, so it names a wave: one of this test's own.
+    const waveRoot = tempDir("oq-martian-board-wave-");
+    newWave("fixture-wave", { root: waveRoot });
+    const env = { ...process.env, OPENQODEX_BENCH_MODEL_ENV: join(home, "azure.env"), OPENQODEX_BENCH_ACCESS_LOG: opts.accessLog, OPENQODEX_BENCH_WAVES: join(waveRoot, "index/waves"), TMPDIR: home, NO_PROXY: "127.0.0.1,localhost", no_proxy: "127.0.0.1,localhost" };
     const r = await new Promise((done) => {
-      const child = spawn(process.execPath, [JUDGE, out, "--checkout", OFFLINE, "--python", PYTHON], { env });
+      const child = spawn(process.execPath, [JUDGE, out, "--checkout", OFFLINE, "--python", PYTHON, "--wave", "fixture-wave"], { env });
       let stdout = "";
       let stderr = "";
       child.stdout.on("data", (c) => (stdout += c));
@@ -595,15 +599,21 @@ describe("Martian's own pipeline judges the converted fixture", () => {
     });
     await provider.close();
     expect(r.status, `${r.stdout}\n${r.stderr}`).toBe(0);
+    // The loopback usage relay measures actual token usage and settles real spend (not estimated).
+    const journal = readFileSync(openWave("fixture-wave", { root: waveRoot }).file, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    expect(journal.slice(1).map((l) => [l.kind, l.path ?? null, l.estimated ?? false])).toEqual([["reserve", "judge-martian", false], ["settle", null, false]]);
+    expect(journal[2].actualUsd).toBeGreaterThan(0);
+    expect(journal[2].actualUsd).toBeLessThan(journal[1].forecastUsd);
     const board = join(out, "outside", "martian");
     const record = readJson(join(board, "eval.json"));
     expect(record).toMatchObject({ commit: COMMIT, checkout: { commit: COMMIT, tree: expect.stringMatching(/^[0-9a-f]{40}$/) }, judge: { deployment: "gpt-5.2" }, problems: [] });
+    expect(record.costUsd).toBeCloseTo(journal[2].actualUsd, 9);
     expect(record.steps.map((s) => [s.step, s.exit])).toEqual([["step2_extract_comments", 0], ["step2_5_dedup_candidates", 0], ["step3_judge_comments", 0], ["score_profiles", 0], ["score_profiles totals", 0]]);
     expect(record.judging).toMatchObject({ reviews: 3, errorsCount: 0 });
-    // Their client sends the key as a bearer token, to the chat completions path, naming the judge deployment.
+    // The relay forwards to Azure with api-key auth, strips temperature, and names the judge deployment.
     expect(provider.seen.length).toBeGreaterThan(0);
-    expect(provider.seen.every((s) => s.path === "/v1/chat/completions" && s.authorization === `Bearer ${key}` && s.apiKey === null && s.model === "gpt-5.2" && s.temperature === 0)).toBe(true);
-    expect(new Set(provider.seen.map((s) => s.kind))).toEqual(new Set(["extract", "dedup", "judge"]));
+    expect(provider.seen.every((s) => s.path === "/v1/chat/completions" && s.apiKey === key && s.authorization === null && s.model === "gpt-5.2" && s.temperature === undefined)).toBe(true);
+    expect(new Set(provider.seen.map((s) => s.kind))).toEqual(new Set(["probe", "extract", "dedup", "judge"]));
     // Nothing of the endpoint in the output or any file of the run.
     const leaks = [["stdout", r.stdout], ["stderr", r.stderr], ...filesUnder(out).map((p) => [p, readFileSync(p, "utf8")])].filter(([, text]) => endpointSecrets(provider.base, key).some((s) => text.includes(s)));
     expect(leaks.map(([where]) => where)).toEqual([]);

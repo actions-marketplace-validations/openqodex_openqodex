@@ -12,9 +12,10 @@
 import { accessSync, constants, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { parseConfig } from "@openqodex/core";
+import { LineSet, parseConfig } from "@openqodex/core";
 import type { BuiltinScanner, ScannerSource } from "@openqodex/core";
 import { ADAPTERS, IN_PROCESS } from "../adapters/index.js";
+import { SOCKET_DIR_MAX } from "../adapters/tflint.js";
 import { runScanners } from "../run.js";
 import { checkCase, type CheckCase } from "./check-cases.js";
 import { createToolResolver } from "./index.js";
@@ -62,6 +63,8 @@ export async function preinstallScanners(opts: PreinstallOptions): Promise<Prein
   const table = loadToolchain();
   const cache = mkdtempSync(join(tmpdir(), "openqodex-preinstall-"));
   const place: InstallPlace = { root, cache, owner: root };
+  // The runtime probes run in the download cache, never in the OpenQodex home.
+  const probeHome = join(cache, "runtime-probe");
   const failures = new Map<ScannerSource, string>();
   try {
     await Promise.all(
@@ -71,7 +74,7 @@ export async function preinstallScanners(opts: PreinstallOptions): Promise<Prein
           if (isInstalled(root, scanner, table.tools[scanner]!)) return;
           opts.onProgress?.(`installing ${scanner} ${table.tools[scanner]!.version}`);
           try {
-            await installTool(scanner, { table, place });
+            await installTool(scanner, { table, place, probeHome });
           } catch (error) {
             failures.set(scanner, error instanceof Error ? error.message : String(error));
           }
@@ -95,14 +98,21 @@ export async function checkScanners(opts: {
 }): Promise<PreinstallResult> {
   const root = resolve(opts.installRoot);
   const tools: PreinstallTool[] = [];
-  // One at a time: a check case is a real scan, and several heavy scanners
-  // at once could pass their timeouts on a small build machine.
-  for (const scanner of required(opts.require)) tools.push(await checkOne(scanner, root, opts));
+  // The runtime probes run in a temporary folder of this check's own,
+  // removed at the end: a check writes nothing in the OpenQodex home.
+  const probeHome = mkdtempSync(join(tmpdir(), "openqodex-probe-"));
+  try {
+    // One at a time: a check case is a real scan, and several heavy scanners
+    // at once could pass their timeouts on a small build machine.
+    for (const scanner of required(opts.require)) tools.push(await checkOne(scanner, root, probeHome, opts));
+  } finally {
+    rmSync(probeHome, { recursive: true, force: true });
+  }
   const missing = tools.filter((t) => !t.ok).map((t) => `${t.scanner}: ${t.detail}`);
   return { ok: missing.length === 0, missing, tools };
 }
 
-async function checkOne(scanner: ScannerSource, root: string, opts: { onProgress?: (line: string) => void; installFailures?: Map<ScannerSource, string> }): Promise<PreinstallTool> {
+async function checkOne(scanner: ScannerSource, root: string, probeHome: string, opts: { onProgress?: (line: string) => void; installFailures?: Map<ScannerSource, string> }): Promise<PreinstallTool> {
   if (scanner.startsWith("custom:")) {
     return { scanner, version: null, ok: false, detail: "a custom scanner is never preinstalled: it runs only after `openqodex trust` approves it in its repository" };
   }
@@ -112,7 +122,7 @@ async function checkOne(scanner: ScannerSource, root: string, opts: { onProgress
   const recipe = table.tools[scanner];
   if (!recipe) return { scanner, version: null, ok: false, detail: "no install recipe; this build cannot run it" };
   const version = recipe.version;
-  const runtime = await missingRuntime(recipe);
+  const runtime = await missingRuntime(recipe, probeHome);
   if (runtime) return { scanner, version, ok: false, detail: runtime };
   if (!isInstalled(root, scanner, recipe)) {
     const why = opts.installFailures?.get(scanner) ?? unsupportedReason(table, recipe) ?? `not installed at ${version}`;
@@ -135,15 +145,37 @@ function markedVersion(root: string, tool: string, recipe: Recipe): string | nul
   }
 }
 
+// The folder a check case runs in. Never under the install root, which may
+// be long or read-only. TFLint binds a Unix socket in the scratch root's
+// temporary folder, <work>/s/tmp, which must be SOCKET_DIR_MAX bytes or
+// fewer (tflint.ts). So: under the system's temporary folder when that
+// fits and can be written; else under /tmp off Windows; else under the
+// temporary folder anyway, where only the TFLint check is refused.
+const CHECK_TMP = join("oq-c-000000", "s", "tmp");
+export function makeCheckWorkDir(): string {
+  const temp = resolve(tmpdir());
+  if (Buffer.byteLength(join(temp, CHECK_TMP), "utf8") <= SOCKET_DIR_MAX) {
+    try {
+      return mkdtempSync(join(temp, "oq-c-"));
+    } catch {
+      // A missing or read-only temporary folder: /tmp below.
+    }
+  }
+  if (process.platform !== "win32") {
+    try {
+      return mkdtempSync("/tmp/oq-c-");
+    } catch {
+      // No usable /tmp: the temporary folder below.
+    }
+  }
+  return mkdtempSync(join(temp, "oq-c-"));
+}
+
 // The case's files in a fresh repository, every line changed, scanned by its
-// scanner alone with installs off and a scratch root of its own. The work
-// folder sits under the install root with short names, not under the
-// system's temporary folder: TFLint binds a Unix socket under the scratch
-// root's TMPDIR, and that path has a bound of about 100 bytes (tflint.ts),
-// which macOS's temporary folder alone takes half of.
+// scanner alone with installs off and a scratch root of its own, in a work
+// folder of its own (makeCheckWorkDir), removed at the end.
 async function runCheckCase(c: CheckCase, root: string): Promise<{ ok: boolean; detail: string }> {
-  mkdirSync(root, { recursive: true });
-  const work = mkdtempSync(join(root, ".c-"));
+  const work = makeCheckWorkDir();
   try {
     const repo = join(work, "repo");
     const files = c.files();
@@ -152,7 +184,7 @@ async function runCheckCase(c: CheckCase, root: string): Promise<{ ok: boolean; 
       writeFileSync(join(repo, name), body);
     }
     const paths = Object.keys(files);
-    const coverage = new Map(paths.map((p) => [p, new Set(files[p]!.split("\n").map((_, i) => i + 1))]));
+    const coverage = new Map(paths.map((p) => [p, new LineSet().addRange(1, files[p]!.split("\n").length)]));
     const { scan } = await runScanners({
       repoDir: repo,
       changedPaths: paths,
@@ -164,7 +196,12 @@ async function runCheckCase(c: CheckCase, root: string): Promise<{ ok: boolean; 
     });
     const summary = scan.scanners.find((s) => s.scanner === c.scanner);
     const ran = summary?.status === "ran";
-    const found = c.rule === null || scan.candidates.some((x) => x.source === c.scanner && x.ruleId === c.rule && x.filePath === c.anchor);
+    const expectedToken = c.rule === null ? null : `${c.scanner}:${c.rule}`;
+    const found =
+      c.rule === null ||
+      scan.candidates.some((x) => x.source === c.scanner && x.ruleId === c.rule && x.filePath === c.anchor) ||
+      (expectedToken !== null &&
+        (scan.trail ?? []).some((t) => t.token === expectedToken && t.file === c.anchor && (t.stage === "kept" || t.stage === "merged")));
     if (ran && found) return { ok: true, detail: c.rule === null ? "ran its check case" : `reported ${c.rule} on ${c.anchor}` };
     const state = summary === undefined ? "no result" : `${summary.status}${summary.reason ? `: ${summary.reason}` : ""}`;
     const others = ran ? `ran, ${scan.candidates.length} other finding${scan.candidates.length === 1 ? "" : "s"}` : state;

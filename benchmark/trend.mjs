@@ -132,6 +132,15 @@
 //    after accept: accept refuses numbers that differ from the run's
 //    score.json, refuses a copy of the asset (which has none) for an entry
 //    that has them, and records their hash (boardHash) beside the score hash.
+// 18. A board number that moved inside its noise is called a gain: a
+//    Greptile or Martian gain is called only when both runs' repeat ranges
+//    (lib/noise.mjs) do not overlap and the rise is larger than the judge's
+//    disagreement with itself on its fixed sample (the calibration's
+//    judgeVariability). The range is descriptive, not a confidence
+//    interval, and a board line never raises the alarm.
+// 19. Accept rewrites an entry a comparison record pins by the hash of its
+//    bytes, so a record a person signed stops validating (issue 286): accept
+//    refuses such a run, names the record, and writes neither file.
 
 import { appendFileSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -139,11 +148,15 @@ import { basename, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { benchRoot, repoRoot } from "./lib/cases.mjs";
 import { externalRefusals, inputDifferences } from "./lib/external.mjs";
-import { ACCEPTED_VERSION, acceptedPath, acceptedProblems, boardHash, buildEntry, entryProblems, groupKeys, hashFolder, hashReviewedFolder, indexRoot, listEntries, resultsRoot, scoreHash, writeEntry } from "./lib/index.mjs";
+import { ACCEPTED_VERSION, acceptedPath, acceptedProblems, acceptedRecord, buildEntry, entryProblems, groupKeys, hashFolder, hashReviewedFolder, heldOutAccessPath, indexRoot, isPackageBuild, listEntries, pinProblems, resolvePackageHarness, resultsRoot, writeEntry } from "./lib/index.mjs";
 import { ISSUE_METRICS, RESAMPLES, clusterFn, pairedBounds, pairedSums, seedOf } from "./lib/interval.mjs";
+import { SHA512_SRI, npmRegistryAnswer, verifyNpmPackageManifest } from "./lib/package.mjs";
 import { isPersonName, readPeople } from "./lib/rulings.mjs";
 import { claudeRunModels, savedSampleRows } from "./lib/runner.mjs";
 import { canonical, rulesDifferences } from "./lib/score.mjs";
+import { boardConfigOf } from "./lib/martian-board.mjs";
+import { boardGain } from "./lib/noise.mjs";
+import { SUITES } from "./lib/suites.mjs";
 
 // Who may accept a run: the people of the adjudication file's folder.
 const peopleFolder = join(benchRoot, "review-queue");
@@ -221,6 +234,38 @@ function leaves(v, at = "", out = new Map()) {
     for (const k of Object.keys(v).sort()) if (!NOT_COMPARED.has(k)) leaves(v[k], at === "" ? k : `${at}.${k}`, out);
   } else out.set(at, v);
   return out;
+}
+
+// The judge's disagreement with itself for a run's board: the judgeVariability
+// rate of the calibration its comparison record pins, or null.
+export function judgeDisagreement(index, entry, board) {
+  // A suite with no board has no disagreement to read.
+  if (!entry.release || !board) return null;
+  const file = join(index, "comparisons", `${entry.release}.json`);
+  if (!existsSync(file)) return null;
+  for (const ref of JSON.parse(readFileSync(file, "utf8")).calibrations ?? []) {
+    const path = join(index, "..", ref.file);
+    const calibration = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : null;
+    if (calibration?.board?.name === board) return calibration.judgeVariability?.rate ?? null;
+  }
+  return null;
+}
+
+// The board line of one configuration: the newest run's repeat range
+// against the accepted run's, and whether a gain is called (failure 18).
+// Null when the suite has no Greptile or Martian board or either run has
+// no range for the configuration.
+export function boardLine(accepted, candidate, config, { disagreement = null } = {}) {
+  const board = SUITES[candidate.suite]?.board;
+  if (board !== "greptile" && board !== "martian") return null;
+  let key;
+  try { key = boardConfigOf(config); } catch { return null; }
+  const before = accepted.outside?.[board]?.range?.[key];
+  const after = candidate.outside?.[board]?.range?.[key];
+  if (!before || !after) return null;
+  const shown = (r) => r.metric === "caught" ? `mean ${r.mean.toFixed(1)} of ${r.of} caught (${r.min} to ${r.max} over ${r.repeats} repeats)` : `mean ${r.metric.toUpperCase()} ${r.mean.toFixed(3)} (${r.min.toFixed(3)} to ${r.max.toFixed(3)} over ${r.repeats} repeats)`;
+  const g = boardGain(before, after, { disagreement });
+  return { ...g, text: `Board ${board}, a range over repeats, descriptive and not a confidence interval: ${shown(after)} against ${shown(before)}; ${g.called ? "a gain" : `no gain is called: ${g.why}`}.` };
 }
 
 // One configuration of a scanner-only run against the accepted run of its
@@ -420,7 +465,7 @@ function groupLabel(e, g) {
   const split = `${e.split} split${e.splitHash ? ` ${e.splitHash.slice(0, 8)}` : ""}${e.subset ? `, subset ${e.subset}` : ""}`;
   if (e.mode === "scan") return `${e.suite}, ${split}, scanner-only (no reviewer), ${e.path} path, scan rules version ${e.rulesVersion}`;
   const rules = e.rulesVersion === null || e.rulesVersion === undefined ? "legacy rules (each run scored by its own scorer)" : `rules version ${e.rulesVersion}`;
-  return `${e.suite}, ${split}, ${e.mode}, ${e.path} path, ${g.reviewer} (${g.model}), ${g.config}, ${rules}`;
+  return `${e.suite}, ${split}, ${e.mode}, ${e.path} path, ${g.reviewer} (${g.model}), ${g.config}, ${rules}${e.effort ? `, effort ${e.effort}` : ""}`;
 }
 
 function row(e, config, current) {
@@ -488,6 +533,8 @@ export function runTrend({ index = indexRoot, suite = null, mode = null, config 
       log(`The accepted run ${acceptedId} is the newest of this group.`);
       continue;
     }
+    const line = boardLine(accepted, newest, g.config, { disagreement: judgeDisagreement(index, newest, SUITES[newest.suite]?.board) });
+    if (line) log(line.text);
     if (newest.perCase === null || accepted.perCase === null) {
       log(`Held-out entries hold aggregates only, so ${newest.runId} is not paired with ${acceptedId}.`);
       continue;
@@ -533,7 +580,12 @@ export function acceptRefusals(e) {
   if (e.legacy) out.push("it is a legacy run, scored by its own scorer before score format 3; legacy runs are listed, never accepted");
   if (e.accepted) out.push(`it is already accepted (${e.acceptedAt} by ${e.acceptedBy})`);
   if (e.draft === true) out.push("it is a draft run, whose cases need not match the lock");
-  if (e.build?.dirty !== false) out.push("its build is dirty: the commit does not hold the tree the reviewed CLI was built from");
+  if (e.seenDiagnostic === true || e.publishable === false) out.push("it is a seen-diagnostic run, which is never accepted");
+  if (isPackageBuild(e.build)) {
+    if (!SHA512_SRI.test(e.build.integrity ?? "")) out.push("its package build does not hold a full sha512 integrity");
+    if (!/^[0-9a-f]{40}$/.test(e.build.harness ?? "")) out.push("its package build does not name a full harness commit");
+    if (e.build.harnessDirty !== false) out.push("its harness checkout is dirty: the harness commit does not hold the tree that ran the benchmark");
+  } else if (e.build?.dirty !== false) out.push("its build is dirty: the commit does not hold the tree the reviewed CLI was built from");
   if (e.ended?.how !== "finished") out.push(`it ended as "${e.ended?.how ?? "unknown"}"${e.ended?.why ? ` (${e.ended.why})` : ""}, not finished`);
   // Unknown counts as missing: a run made before run.mjs records its scanner
   // preflight (P1-T13) may have lacked Ruby or Go scanners, so no such run
@@ -551,7 +603,7 @@ export function acceptRefusals(e) {
 // copy fetched from the asset (its list hash is the asset's), and the entry
 // built from its files the way publish-run.mjs builds it must equal the
 // committed one, the accepted mark aside.
-export async function runMismatch(entry, results, index = indexRoot) {
+export async function runMismatch(entry, results, index = indexRoot, { registry = npmRegistryAnswer, accessLog = heldOutAccessPath(index) } = {}) {
   const folder = join(results, entry.runId);
   if (!existsSync(join(folder, "manifest.json"))) return [`the run folder ${folder} is missing: fetch it with node benchmark/fetch-run.mjs ${entry.runId}, or name the folder that holds it with --results`];
   const { listHash: hash } = hashFolder(folder);
@@ -562,8 +614,11 @@ export async function runMismatch(entry, results, index = indexRoot) {
   let rebuilt;
   try {
     const read = (file) => JSON.parse(readFileSync(join(folder, file), "utf8"));
+    const manifest = read("manifest.json");
     const resumes = existsSync(join(folder, "resumes.jsonl")) ? readFileSync(join(folder, "resumes.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
-    rebuilt = buildEntry({ runId: entry.runId, manifest: read("manifest.json"), resumes, score: read("score.json"), asset: entry.asset, privateListHash: entry.privateListHash });
+    const verified = await verifyNpmPackageManifest(manifest, { registry });
+    const harness = verified !== null ? resolvePackageHarness({ runId: entry.runId, manifest, accessLog }) : undefined;
+    rebuilt = buildEntry({ runId: entry.runId, manifest, resumes, score: read("score.json"), asset: entry.asset, privateListHash: entry.privateListHash, ...(harness !== undefined ? { harness } : {}) });
   } catch (error) {
     return [`the entry cannot be built again from ${folder}: ${error.message}`];
   }
@@ -593,15 +648,17 @@ export async function runMismatch(entry, results, index = indexRoot) {
 }
 
 // Marks one run accepted and points every group it holds at it.
-export async function acceptRun({ index = indexRoot, results = resultsRoot, runId, by, people = readPeople(peopleFolder), now = new Date().toISOString(), log = console.log }) {
+export async function acceptRun({ index = indexRoot, results = resultsRoot, runId, by, people = readPeople(peopleFolder), now = new Date().toISOString(), log = console.log, registry = npmRegistryAnswer, accessLog = heldOutAccessPath(index) }) {
   if (typeof by !== "string" || by.trim() === "") throw new Refusal("--accept needs --by <name>: who accepts the run");
   // A person accepts a baseline, never a model or an agent (failure 16).
   if (!isPersonName(by, people)) throw new Refusal(`refused: --by ${JSON.stringify(by)} is not a person named in ${relative(repoRoot, join(peopleFolder, "people.json"))} (${people.join(", ") || "it names nobody"}); a model or an agent never accepts a run`);
   const { byId, pointer } = readIndex(index);
   const entry = byId.get(runId);
   if (!entry) throw new Refusal(`refused: the index holds no entry ${runId}`);
+  const marked = { ...entry, accepted: true, acceptedAt: now, acceptedBy: by };
   const why = acceptRefusals(entry);
-  if (why.length === 0) why.push(...await runMismatch(entry, results, index));
+  if (why.length === 0) why.push(...pinProblems(marked, join(index, "runs")));
+  if (why.length === 0) why.push(...await runMismatch(entry, results, index, { registry, accessLog }));
   if (why.length > 0) throw new Refusal(`refused: ${runId} cannot be accepted:\n${why.map((w) => `- ${w}`).join("\n")}`);
   if (entry.mode !== "scan" && entry.reviewers?.claude) {
     // The index entry keeps no requested model; the run folder's manifest, checked above, does.
@@ -609,16 +666,15 @@ export async function acceptRun({ index = indexRoot, results = resultsRoot, runI
     const observed = claudeRunModels(savedSampleRows(join(results, runId)), requested);
     if (observed.why) throw new Refusal(`refused: ${runId} cannot be accepted: ${observed.why}`);
   }
-  const marked = { ...entry, accepted: true, acceptedAt: now, acceptedBy: by };
   const written = writeEntry(marked, join(index, "runs"));
-  const board = boardHash(marked);
-  const record = { runId, commit: entry.build.commit, scoreHash: scoreHash(marked), ...(board === null ? {} : { boardHash: board }), acceptedAt: now, acceptedBy: by };
+  const record = acceptedRecord(marked, { acceptedAt: now, acceptedBy: by });
   const groups = { ...pointer?.groups };
   const keys = groupKeys(marked).map((g) => g.key);
   for (const key of keys) groups[key] = record;
   const next = { version: ACCEPTED_VERSION, ...record, groups: Object.fromEntries(Object.keys(groups).sort().map((k) => [k, groups[k]])) };
   writeFileSync(acceptedPath(index), `${JSON.stringify(next, null, 2)}\n`);
-  log(`Accepted ${runId} (commit ${entry.build.commit}) by ${by} for ${keys.length} ${keys.length === 1 ? "group" : "groups"}:`);
+  const label = isPackageBuild(entry.build) ? `${entry.build.package}, harness ${entry.build.harness}` : `commit ${entry.build.commit}`;
+  log(`Accepted ${runId} (${label}) by ${by} for ${keys.length} ${keys.length === 1 ? "group" : "groups"}:`);
   for (const key of keys) log(`- ${key}`);
   log(`Commit ${acceptedPath(index)} and ${written} in the pull request that carries the decision.`);
 }

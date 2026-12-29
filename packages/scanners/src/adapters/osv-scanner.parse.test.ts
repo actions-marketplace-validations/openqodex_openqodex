@@ -47,9 +47,18 @@
 //      the GHSA id, so cargo-deny's finding of the same advisory, named by
 //      its RustSec id, never merges with it.
 
+import { makeLineSet } from "../../../../tests/line-set.mjs";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { parseOsvScannerJson } from "./osv-scanner.js";
+import type { StaticFinding } from "@openqodex/core";
+import {
+  consolidateOsvFindings,
+  copyDependencyFact,
+  getDependencyFact,
+  isUnanchoredFinding,
+  osvUpgradeBucket,
+  parseOsvScannerJson,
+} from "./osv-scanner.js";
 
 type Vuln = Record<string, unknown>;
 
@@ -87,9 +96,10 @@ describe("anchoring an advisory to lockfile lines (A)", () => {
       new Map([["package-lock.json", LOCK]]),
     );
     // Line 3 is the bare declaration, with no version anywhere near it;
-    // lines 17 to 18 are the resolved entry that the bump changed.
+    // lines 17 to 19 are the resolved entry (excluding closing brace).
     expect(out).toHaveLength(1);
-    expect(out[0]).toMatchObject({ lineStart: 17, lineEnd: 18 });
+    expect(out[0]).toMatchObject({ lineStart: 17, lineEnd: 19 });
+    expect(isUnanchoredFinding(out[0]!)).toBe(false);
   });
 
   it("covers the version line when the name and version are adjacent (1)", () => {
@@ -99,14 +109,30 @@ describe("anchoring an advisory to lockfile lines (A)", () => {
       new Map([["package-lock.json", lines]]),
     );
     expect(finding).toMatchObject({ lineStart: 2, lineEnd: 3 });
+    expect(isUnanchoredFinding(finding!)).toBe(false);
   });
 
-  it("falls back to line 1 with no lockfile content (3)", () => {
-    const [finding] = parseOsvScannerJson(
+  it("falls back to line 1 and marks unanchored when lockfile lines are missing, empty or unmatched (3)", () => {
+    const [missing] = parseOsvScannerJson(
       report("go.mod", [pkg("golang.org/x/net", undefined, [{ id: "GO-2022-0001" }])]),
       new Map(),
     );
-    expect(finding).toMatchObject({ lineStart: 1, lineEnd: 1 });
+    expect(missing).toMatchObject({ lineStart: 1, lineEnd: 1 });
+    expect(isUnanchoredFinding(missing!)).toBe(true);
+
+    const [empty] = parseOsvScannerJson(
+      report("package-lock.json", [pkg("lodash", "4.17.20", [{ id: "GHSA-x" }])]),
+      new Map([["package-lock.json", []]]),
+    );
+    expect(empty).toMatchObject({ lineStart: 1, lineEnd: 1 });
+    expect(isUnanchoredFinding(empty!)).toBe(true);
+
+    const [unmatched] = parseOsvScannerJson(
+      report("package-lock.json", [pkg("lodash", "9.9.9", [{ id: "GHSA-x" }])]),
+      new Map([["package-lock.json", LOCK]]),
+    );
+    expect(unmatched).toMatchObject({ lineStart: 1, lineEnd: 1 });
+    expect(isUnanchoredFinding(unmatched!)).toBe(true);
   });
 
   it("reports the repository-relative path, not the absolute one osv printed (11)", () => {
@@ -210,6 +236,32 @@ describe("aliased advisories (15)", () => {
       expect(out.map((f) => f.ruleId)).toEqual(["RUSTSEC-2021-0003"]);
     }
   });
+
+  it("records package name, version and all alias group ids on the dependency fact side channel", () => {
+    const [finding] = parseOsvScannerJson(
+      report("Cargo.lock", [
+        pkg(
+          "smallvec",
+          "1.6.0",
+          [
+            { id: "GHSA-43w2-9j62-hq99", aliases: ["CVE-2021-25900"] },
+            { id: "RUSTSEC-2021-0003", aliases: ["CVE-2021-25900", "EXTRA-1"] },
+          ],
+          [{ ids: ["GHSA-43w2-9j62-hq99", "RUSTSEC-2021-0003"], aliases: ["CVE-2021-25900"], max_severity: "9.8" }],
+        ),
+      ]),
+      new Map(),
+    );
+    expect(finding?.ruleId).toBe("RUSTSEC-2021-0003");
+    expect(Object.keys(finding!)).not.toContain("dependencyFact");
+    const fact = getDependencyFact(finding!);
+    expect(fact?.name).toBe("smallvec");
+    expect(fact?.version).toBe("1.6.0");
+    expect(fact?.aliases?.slice().sort()).toEqual(["CVE-2021-25900", "EXTRA-1", "GHSA-43w2-9j62-hq99"]);
+    const copy = { ...finding! };
+    copyDependencyFact(finding!, copy);
+    expect(getDependencyFact(copy)).toEqual(fact);
+  });
 });
 
 describe("what yields nothing (D)", () => {
@@ -245,9 +297,10 @@ describe("choosing the place to anchor (13, 14)", () => {
     const [finding] = parseOsvScannerJson(
       report("package-lock.json", [pkg("lodash", "4.17.20", [{ id: "GHSA-x" }])]),
       new Map([["package-lock.json", DECLARED]]),
-      { coverage: new Map([["package-lock.json", new Set([6, 7])]]) },
+      { coverage: new Map([["package-lock.json", makeLineSet([6, 7])]]) },
     );
-    expect(finding).toMatchObject({ lineStart: 5, lineEnd: 6 });
+    expect(finding).toMatchObject({ lineStart: 5, lineEnd: 7 });
+    expect(isUnanchoredFinding(finding!)).toBe(false);
   });
 
   it("gives a nested lockfile its own path, with or without the repo root (14)", () => {
@@ -292,5 +345,245 @@ describe("fixed versions", () => {
   it("reads matching npm fixed events from captured 2.6.0 JSON", () => {
     const findings = parseOsvScannerJson(JSON.stringify(captured), new Map());
     expect(findings.find((f) => f.ruleId === "GHSA-p6mc-m468-83gw")?.fixedIn).toEqual(["4.17.19"]);
+  });
+});
+
+describe("per-package remediation consolidation", () => {
+  const captured = JSON.parse(readFileSync(new URL("../../test/fixtures/osv-lodash-2.6.0.json", import.meta.url), "utf8"));
+
+  it("classifies upgrade buckets by no-fix, semver major of minimum applicable fix, or non-semver fixed", () => {
+    expect(osvUpgradeBucket([], "1.0.0")).toBe("no-fix");
+    expect(osvUpgradeBucket(undefined, "1.0.0")).toBe("no-fix");
+    expect(osvUpgradeBucket(["4.17.19"], "4.17.15")).toBe("major:4");
+    expect(osvUpgradeBucket(["v1.2.4"], "1.2.3")).toBe("major:1");
+    expect(osvUpgradeBucket(["2.0.0-rc.1"], "1.9.0")).toBe("major:2");
+    expect(osvUpgradeBucket(["15.5.28", "16.4.1"], "15.5.10")).toBe("major:15");
+    expect(osvUpgradeBucket(["15.5.28", "16.4.1"], "16.1.0")).toBe("major:16");
+    expect(osvUpgradeBucket(["abcdef123456"], "1.0.0")).toBe("fixed");
+    expect(osvUpgradeBucket(["20260101"], "1.0.0")).toBe("fixed");
+  });
+
+  it("leaves a single advisory group untouched", () => {
+    const findings = parseOsvScannerJson(
+      report("package-lock.json", [
+        pkg("lodash", "4.17.20", [
+          {
+            id: "GHSA-p6mc-m468-83gw",
+            aliases: ["CVE-2020-8203"],
+            summary: "Prototype pollution in lodash",
+          },
+        ]),
+      ]),
+      new Map([["package-lock.json", LOCK]]),
+    );
+    const out = consolidateOsvFindings(findings);
+    expect(out).toHaveLength(1);
+    expect(out[0]).toBe(findings[0]);
+  });
+
+  it("consolidates captured lodash@4.17.15 advisories into one deterministic remediation finding without mutating inputs", () => {
+    const findings = parseOsvScannerJson(JSON.stringify(captured), new Map([["package-lock.json", LOCK]]));
+    expect(findings).toHaveLength(6);
+    const snapshot = structuredClone(findings);
+    const absorbed = new Map<typeof findings[number], typeof findings[number]>();
+    const originalOf = new Map<typeof findings[number], typeof findings[number]>();
+
+    const out = consolidateOsvFindings(findings, undefined, absorbed, originalOf);
+    expect(findings).toEqual(snapshot);
+    expect(out).toHaveLength(1);
+    const consolidated = out[0]!;
+    expect(consolidated.ruleId).toBe("GHSA-35jh-r3h4-6jhm");
+    expect(consolidated.severity).toBe("high");
+    expect(consolidated.fixedIn).toEqual(["4.18.0", "4.17.23", "4.17.21", "4.17.19"]);
+    expect(consolidated.reference).toBe("https://osv.dev/vulnerability/GHSA-35jh-r3h4-6jhm");
+    expect(consolidated.message).toContain("lodash@4.17.15: 6 advisories");
+    expect(consolidated.message).toContain("GHSA-35jh-r3h4-6jhm");
+    expect(consolidated.message).toContain("GHSA-p6mc-m468-83gw");
+    expect(consolidated.message).toContain("highest: high");
+    expect(consolidated.message).toMatch(/\. Upgrade to >= 4\.18\.0$/);
+    expect(consolidated.message.length).toBeLessThanOrEqual(500);
+
+    const primary = findings.find((f) => f.ruleId === "GHSA-35jh-r3h4-6jhm")!;
+    expect(originalOf.get(consolidated)).toBe(primary);
+    expect(absorbed.size).toBe(5);
+    for (const f of findings) {
+      if (f === primary) expect(absorbed.has(f)).toBe(false);
+      else expect(absorbed.get(f)).toBe(primary);
+    }
+
+    const fact = getDependencyFact(consolidated);
+    expect(fact?.name).toBe("lodash");
+    expect(fact?.version).toBe("4.17.15");
+    expect(fact?.aliases).toEqual(
+      expect.arrayContaining([
+        "GHSA-29mw-wpgm-hmr9",
+        "GHSA-f23m-r3pf-42rh",
+        "GHSA-p6mc-m468-83gw",
+        "GHSA-r5fr-rjxr-66jc",
+        "GHSA-xxjr-mmjv-4gpg",
+        "CVE-2020-28500",
+        "CVE-2020-8203",
+        "CVE-2021-23337",
+        "CVE-2025-13465",
+        "CVE-2026-2950",
+        "CVE-2026-4800",
+      ]),
+    );
+    expect(fact?.aliases).not.toContain("GHSA-35jh-r3h4-6jhm");
+
+    // Order-independent: reversed input yields the exact same consolidated finding.
+    const reversed = consolidateOsvFindings([...findings].reverse());
+    expect(reversed).toEqual(out);
+  });
+
+  it("picks primary ruleId by highest severity, then RUSTSEC > GHSA > CVE > other, then lexicographical", () => {
+    const mkPkg = (vulns: Vuln[]) => ({
+      package: { name: "crate-a", version: "1.0.0", ecosystem: "crates.io" },
+      vulnerabilities: vulns.map((v) => ({
+        ...v,
+        affected: [{ package: { name: "crate-a", ecosystem: "crates.io" }, ranges: [{ events: [{ fixed: "1.1.0" }] }] }],
+      })),
+      groups: [],
+    });
+
+    const sameSev = parseOsvScannerJson(
+      report("Cargo.lock", [
+        mkPkg([
+          { id: "GO-2026-0001", database_specific: { severity: "HIGH" } },
+          { id: "CVE-2026-0001", database_specific: { severity: "HIGH" } },
+          { id: "GHSA-aaaa-0001", database_specific: { severity: "HIGH" } },
+          { id: "RUSTSEC-2026-0009", database_specific: { severity: "HIGH" } },
+        ]),
+      ]),
+      new Map(),
+    );
+    expect(consolidateOsvFindings(sameSev)[0]?.ruleId).toBe("RUSTSEC-2026-0009");
+
+    const higherBeatsPrefix = parseOsvScannerJson(
+      report("Cargo.lock", [
+        mkPkg([
+          { id: "RUSTSEC-2026-0009", database_specific: { severity: "MEDIUM" } },
+          { id: "CVE-2026-9999", database_specific: { severity: "CRITICAL" } },
+        ]),
+      ]),
+      new Map(),
+    );
+    const [winner] = consolidateOsvFindings(higherBeatsPrefix);
+    expect(winner?.ruleId).toBe("CVE-2026-9999");
+    expect(winner?.severity).toBe("critical");
+    expect(winner?.reference).toBe("https://nvd.nist.gov/vuln/detail/CVE-2026-9999");
+  });
+
+  it("separates major-branch fixes from no-fix advisories and caps listed IDs at 6 with +N more", () => {
+    const affected = (fixed?: string) => [
+      {
+        package: { name: "pkgx", ecosystem: "npm" },
+        ranges: [{ events: fixed ? [{ introduced: "0" }, { fixed }] : [{ introduced: "0" }] }],
+      },
+    ];
+    const vulns: Vuln[] = [
+      ...Array.from({ length: 8 }, (_, i) => ({
+        id: `GHSA-m1-000${i + 1}`,
+        aliases: [`CVE-2026-100${i + 1}`],
+        summary: `Major 1 bug ${i + 1}`,
+        database_specific: { severity: i === 7 ? "CRITICAL" : "HIGH" },
+        affected: affected(`1.${i + 2}.0`),
+      })),
+      {
+        id: "GHSA-m2-0001",
+        summary: "Major 2 bug A",
+        database_specific: { severity: "HIGH" },
+        affected: affected("2.0.0"),
+      },
+      {
+        id: "GHSA-m2-0002",
+        summary: "Major 2 bug B",
+        database_specific: { severity: "MEDIUM" },
+        affected: affected("2.3.0"),
+      },
+      {
+        id: "GHSA-nf-0001",
+        summary: "Unfixable bug A",
+        database_specific: { severity: "HIGH" },
+        affected: affected(),
+      },
+      {
+        id: "GHSA-nf-0002",
+        summary: "Unfixable bug B",
+        database_specific: { severity: "LOW" },
+        affected: affected(),
+      },
+    ];
+    const findings = parseOsvScannerJson(
+      report("package-lock.json", [{ package: { name: "pkgx", version: "1.0.0", ecosystem: "npm" }, vulnerabilities: vulns, groups: [] }]),
+      new Map(),
+    );
+    const out = consolidateOsvFindings(findings);
+    expect(out).toHaveLength(3);
+
+    const m1 = out.find((f) => f.ruleId === "GHSA-m1-0008")!;
+    expect(m1.severity).toBe("critical");
+    expect(m1.fixedIn?.[0]).toBe("1.9.0");
+    expect(m1.message).toContain("pkgx@1.0.0: 8 advisories");
+    expect(m1.message).toContain("+2 more; highest: critical");
+    expect(m1.message).toMatch(/\. Upgrade to >= 1\.9\.0$/);
+    expect(m1.message.length).toBeLessThanOrEqual(500);
+    expect(getDependencyFact(m1)?.aliases).toEqual(
+      expect.arrayContaining(["GHSA-m1-0001", "GHSA-m1-0007", "CVE-2026-1001", "CVE-2026-1008"]),
+    );
+
+    const m2 = out.find((f) => f.ruleId === "GHSA-m2-0001")!;
+    expect(m2.fixedIn).toEqual(["2.3.0", "2.0.0"]);
+    expect(m2.message).toMatch(/\. Upgrade to >= 2\.3\.0$/);
+
+    const nf = out.find((f) => f.ruleId === "GHSA-nf-0001")!;
+    expect(nf.fixedIn).toEqual([]);
+    expect(nf.message).toContain("pkgx@1.0.0: 2 advisories");
+    expect(nf.message).toMatch(/\. No fixed version published$/);
+  });
+
+  it("re-points absorbed cross-scanner findings and merges alsoReportedBy tokens onto the consolidated finding", () => {
+    const findings = parseOsvScannerJson(
+      report("Cargo.lock", [
+        {
+          package: { name: "smallvec", version: "1.6.0", ecosystem: "crates.io" },
+          vulnerabilities: [
+            {
+              id: "RUSTSEC-2021-0003",
+              summary: "Primary rust bug",
+              database_specific: { severity: "CRITICAL" },
+              affected: [{ package: { name: "smallvec", ecosystem: "crates.io" }, ranges: [{ events: [{ fixed: "1.6.1" }] }] }],
+            },
+            {
+              id: "RUSTSEC-2021-0004",
+              summary: "Secondary rust bug",
+              database_specific: { severity: "HIGH" },
+              affected: [{ package: { name: "smallvec", ecosystem: "crates.io" }, ranges: [{ events: [{ fixed: "1.6.1" }] }] }],
+            },
+          ],
+          groups: [],
+        },
+      ]),
+      new Map(),
+    );
+    const [osv1, osv2] = findings;
+    const deny1 = { ...osv1!, source: "cargo-deny" as const, severity: "high" as const };
+    const deny2 = { ...osv2!, source: "cargo-deny" as const, severity: "high" as const };
+    const merged = new Map<StaticFinding, string[]>([
+      [osv1!, ["cargo-deny:RUSTSEC-2021-0003"]],
+      [osv2!, ["cargo-deny:RUSTSEC-2021-0004"]],
+    ]);
+    const absorbed = new Map<StaticFinding, StaticFinding>([
+      [deny1, osv1!],
+      [deny2, osv2!],
+    ]);
+
+    const out = consolidateOsvFindings(findings, merged, absorbed);
+    expect(out).toHaveLength(1);
+    const consolidated = out[0]!;
+    expect(merged.get(consolidated)).toEqual(["cargo-deny:RUSTSEC-2021-0003", "cargo-deny:RUSTSEC-2021-0004"]);
+    expect(absorbed.get(osv2!)).toBe(osv1);
+    expect(absorbed.get(deny1)).toBe(osv1);
+    expect(absorbed.get(deny2)).toBe(osv1);
   });
 });

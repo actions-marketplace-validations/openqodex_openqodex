@@ -56,22 +56,49 @@
 //    starts, and records the addition in the manifest and resumes.jsonl.
 import { createHash, randomBytes } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { appendFileSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, cpSync, existsSync, fstatSync, linkSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { RUN_RECORDS } from "./cases.mjs";
 import { REVIEWER_FAILED } from "./reviewers.mjs";
 import { SCAN_CONFIG } from "./scan-score.mjs";
 import { RULES_VERSION, jobIdOf, shownFindings } from "./score.mjs";
 import { controlArgs, controlInput } from "./claude-control.mjs";
+import { retryOnce } from "./halts.mjs";
 
 // The arguments of one laptop review (Claude Code or Codex through
 // `openqodex review`), the same for planted and pull request cases.
-export function laptopReviewArgs({ repo, reportDir, job, web, timeout, instructionsRef, configPath }) {
+// `intentFile`: the case's stated intent (caseIntent), with --intent on.
+// `stages`: the run's --stages, passed on as it is; left out, none.
+// `effort`: the run's --reviewer-effort, passed on as it is; left out, none.
+export function laptopReviewArgs({ repo, reportDir, job, web, timeout, instructionsRef, configPath, intentFile, stages, effort }) {
   const args = ["review", "--cwd", repo, "--report-dir", reportDir, "--reviewer", job.reviewer, "--reviewer-web", web, "--timeout", String(timeout), "--no-color"];
   if (configPath !== undefined) args.push("--config", configPath);
   if (instructionsRef !== undefined) args.push("--instructions-ref", instructionsRef);
   if (!job.graph) args.push("--no-graph");
+  if (intentFile !== undefined) args.push("--intent-file", intentFile);
+  if (stages !== undefined) args.push("--stages", stages);
+  if (effort !== undefined) args.push("--reviewer-effort", effort);
   return args;
+}
+
+// A case's stated intent for the OpenQodex arm with --intent on: the title
+// and body the plain-Claude control gets in its prompt (claude-control.mjs
+// controlInput), title first, a blank line between. Empty when the case
+// has neither.
+export function caseIntent(spec) {
+  return [spec?.title ?? "", spec?.body ?? ""].map((t) => String(t).trim()).filter((t) => t !== "").join("\n\n");
+}
+
+// The intent file of one attempt with --intent on: the case's stated intent
+// (caseIntent) in caseDir/intent.md, beside the repository and outside it.
+// Undefined, and no file, when intent is off or the case has no text.
+export function attemptIntentFile({ intent, spec, caseDir }) {
+  const text = intent === "on" ? caseIntent(spec) : "";
+  if (text === "") return undefined;
+  const file = join(caseDir, "intent.md");
+  writeFileSync(file, `${text}\n`);
+  return file;
 }
 
 export function laptopInvocation(options) {
@@ -116,16 +143,36 @@ export function runManifest({ startedAt, settings, jobs }) {
 }
 
 // One job in a run folder: whether its first attempt folder exists (it
-// started), whether any attempt was saved with its sample.json (it is done),
-// and the next free attempt number (failure 10).
+// started), the next free attempt number, and whether the last saved sample
+// leaves a retry pending. Unsaved folders use a number but no retry (failure 10).
 export function jobState(out, job) {
   let next = 1;
-  let done = false;
+  let last = null;
+  let retryFailures = 0;
   while (existsSync(attemptDir(out, job, next))) {
-    if (existsSync(join(attemptDir(out, job, next), "sample.json"))) done = true;
+    const sample = join(attemptDir(out, job, next), "sample.json");
+    // A sample cut short by a crash mid-write reads as not saved.
+    const saved = existsSync(sample) ? readSample(sample) : null;
+    if (saved !== null) {
+      last = saved;
+      if (retryOnce(last, 0) !== null) retryFailures++;
+    }
     next++;
   }
-  return { started: next > 1, done, next };
+  // The first failure asks for a retry; only later saved failures consume it.
+  const retriesUsed = Math.max(0, retryFailures - 1);
+  // A manifest job carries no reviewer; its saved sample does.
+  const reviewer = job.reviewer ?? last?.reviewer ?? null;
+  const retryPending = typeof reviewer === "string" && reviewer.startsWith("model:") && last !== null && retryOnce(last, retriesUsed) !== null;
+  return { started: next > 1, saved: last !== null, done: last !== null && !retryPending, retryPending, retriesUsed, next };
+}
+
+function readSample(path) {
+  try {
+    return JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    return null;
+  }
 }
 
 export const LOCK_FILE = ".run.lock";
@@ -139,31 +186,74 @@ const alive = (pid) => {
   }
 };
 
-// Takes away a lock whose holder `stalePid` has ended, and only that lock:
-// the file is moved aside in one step, and when what was moved is not the
-// stale holder's (another runner put its own lock there after the stale one
-// was read) it is put back. True when the stale lock is gone.
-export function takeOverStale(path, stalePid) {
-  const aside = `${path}.${process.pid}.${randomBytes(6).toString("hex")}`;
+// The lock file as one open file: its device and inode, which ties a stale
+// lock to the one guard that may replace it, and its text; null when there
+// is none. Reading by an open fd, not by path, so what is checked below is
+// exactly the file whose dev/ino were read, never a different file a rename
+// put at the same path afterward.
+function readLock(path) {
+  let fd;
   try {
-    renameSync(path, aside);
+    fd = openSync(path, "r");
   } catch (error) {
-    if (error.code === "ENOENT") return true;
+    if (error.code === "ENOENT") return null;
     throw error;
   }
-  if (readFileSync(aside, "utf8").trim() === String(stalePid)) {
-    rmSync(aside, { force: true });
-    return true;
-  }
-  // Another runner's lock: back in place, never over a lock made since.
   try {
-    linkSync(aside, path);
-  } catch (error) {
-    if (error.code !== "EEXIST") throw error;
+    const { dev, ino } = fstatSync(fd);
+    return { dev, ino, text: readFileSync(fd, "utf8").trim() };
   } finally {
-    rmSync(aside, { force: true });
+    closeSync(fd);
   }
-  return false;
+}
+
+// Creates a lock file at `path` with this process's PID atomically.
+// Writes to a unique sibling temp file first, then hard-links it into `path`
+// with linkSync (atomic; fails with EEXIST if `path` exists). Because `path`
+// never appears before its bytes are on disk, a SIGKILL mid-acquisition
+// cannot leave a 0-byte lock file at `path`.
+export function createLockFile(path) {
+  const tmp = `${path}.${process.pid}.${randomBytes(6).toString("hex")}`;
+  try {
+    writeFileSync(tmp, `${process.pid}\n`);
+    linkSync(tmp, path);
+  } finally {
+    rmSync(tmp, { force: true });
+  }
+}
+
+// Replaces a lock whose holder `stalePid` has ended with this process's own,
+// and only in one process: lib/budget.mjs's ledger lock took the same race
+// (fixed in PR 125) and uses the same guard. The taker first makes the
+// takeover guard for that very file (its device and inode) by an exclusive
+// create, so one process at a time may act on it; a process taking the lock
+// the usual way never touches this file, so while the guard is there only
+// its holder changes the lock. The holder re-reads the lock and only goes on
+// when it is still that very file (dev and ino, not just a path that could
+// hold a different file by then), with the same text, and still no live
+// process: it then writes its own pid into a fresh file and renames that
+// over the lock in one step, so the path is never briefly empty for a third
+// process to claim. True when this process now holds the lock.
+export function takeOverStale(path, stalePid) {
+  const seen = readLock(path);
+  if (seen === null || seen.text !== String(stalePid) || alive(Number(seen.text))) return false;
+  const guard = `${path}.takeover-${seen.dev}-${seen.ino}`;
+  try {
+    createLockFile(guard);
+  } catch (error) {
+    if (error.code === "EEXIST") return false;
+    throw error;
+  }
+  try {
+    const now = readLock(path);
+    if (now === null || now.dev !== seen.dev || now.ino !== seen.ino || now.text !== seen.text || alive(Number(now.text))) return false;
+    const mine = `${path}.${process.pid}.${randomBytes(6).toString("hex")}`;
+    writeFileSync(mine, `${process.pid}\n`);
+    renameSync(mine, path);
+    return true;
+  } finally {
+    rmSync(guard, { force: true });
+  }
 }
 
 // Takes a run folder for this process, or throws when another live process
@@ -174,24 +264,29 @@ export function takeOverStale(path, stalePid) {
 export function lockRun(out, { file = LOCK_FILE, who = "another run", advice = "wait for it to end, or use another --out" } = {}) {
   mkdirSync(out, { recursive: true });
   const path = join(out, file);
+  const held = () => () => {
+    if (existsSync(path) && readFileSync(path, "utf8").trim() === String(process.pid)) rmSync(path, { force: true });
+  };
   for (let tries = 0; tries < 2; tries++) {
     try {
-      writeFileSync(path, `${process.pid}\n`, { flag: "wx" });
-      return () => {
-        if (existsSync(path) && readFileSync(path, "utf8").trim() === String(process.pid)) rmSync(path, { force: true });
-      };
+      createLockFile(path);
+      return held();
     } catch (error) {
       if (error.code !== "EEXIST") throw error;
       const text = existsSync(path) ? readFileSync(path, "utf8").trim() : "";
       const pid = Number(text);
       if (!/^\d+$/.test(text) || alive(pid)) break;
-      // A lock left by a runner that died: take it over, unless another runner got there first.
-      if (!takeOverStale(path, pid)) break;
+      // A lock left by a runner that died: take it over (this process's own
+      // pid is already written by takeOverStale on success), unless another
+      // runner got there first.
+      if (takeOverStale(path, pid)) return held();
     }
   }
   const holder = existsSync(path) ? readFileSync(path, "utf8").trim() : "unknown";
-  const empty = holder === "" ? `; its lock names no process yet, and if it stays empty, a runner died while writing it: move ${path} away by hand` : "";
-  throw new Error(`${out} is in use by ${who} (process ${holder || "unknown"}); ${advice}${empty}`);
+  const note = holder === ""
+    ? `; its lock names no process yet, and if it stays empty, a runner died while writing it: move ${path}, and any ${file}.takeover-* file beside it, away by hand`
+    : `; if no run is going, move ${path}, and any ${file}.takeover-* file beside it, away by hand`;
+  throw new Error(`${out} is in use by ${who} (process ${holder || "unknown"}); ${advice}${note}`);
 }
 
 const readJsonFile = (path) => {
@@ -285,7 +380,8 @@ export async function executeRun({ out, manifest, resume = false, checkResume = 
         running++;
         try {
           // Read again now: the attempt number is the next free folder at the time the job starts.
-          await runJob(job, jobState(out, job).next, ticket);
+          const state = jobState(out, job);
+          await runJob(job, state.next, ticket, state.retriesUsed);
         } finally {
           running--;
           ticket?.close?.();
@@ -307,7 +403,7 @@ export async function executeRun({ out, manifest, resume = false, checkResume = 
       ...(halt ? { halt } : {}),
       ...(how === "budget" ? { limit: spent.limit, limitKind: spent.limitKind } : {}),
       ...(budget ? budget.summary() : {}),
-      reviewsWithAnAttempt: jobs.filter((j) => jobState(out, j).done).length,
+      reviewsWithAnAttempt: jobs.filter((j) => jobState(out, j).saved).length,
       planned: jobs.length,
       elapsedMin: Math.round((Date.now() - started) / 600) / 100,
     };
@@ -363,8 +459,33 @@ export function failureOf(result, report) {
     return { cause: unavailable ? `no reviewer could start: ${last}` : `no report.json (exit ${result.code ?? result.signal}): ${last}`, infra: true, unavailable };
   }
   if (reviewerFailed) return { cause: reviewerFailed, infra: true, unavailable: false };
-  if (report.completion?.status !== "complete") return { cause: missing.join("; ") || "incomplete", infra: false, unavailable: false };
+  if (report.completion?.status !== "complete") return { cause: shortenedMissing(missing).join("; ") || "incomplete", infra: false, unavailable: false };
   return null;
+}
+
+// Benchmarks also run from standalone copies without the core package.
+// Match the receipt's unread-block shortening, keeping other failures.
+const RANGE_ROW = /^(?: {2})?(?:(?:(?!: ).)+:\d+(?:-\d+)?|(?:(?!: ).)+: (?:old )?line \d+, bytes [\d,]+ to [\d,]+ of [\d,]+)(?: \(deletion(?: [^)]+)?\))?(?: \(part \d+ of \d+\))?$/;
+function shortenedMissing(missing) {
+  const out = [];
+  for (let i = 0; i < missing.length; i++) {
+    const line = missing[i];
+    out.push(line);
+    const heading = /^(\d+) changed (?:range was|ranges were) not examined$/.exec(line);
+    if (!heading) continue;
+    // A split range is one unindented row followed by indented gap rows;
+    // the heading's count names ranges, not rows.
+    let end = i + 1;
+    let ranges = 0;
+    while (end < missing.length && RANGE_ROW.test(missing[end])) {
+      if (!missing[end].startsWith("  ")) ranges++;
+      if (ranges <= 10) out.push(missing[end]);
+      end++;
+    }
+    if (ranges > 10) out.push(`and ${ranges - 10} more; the report names each one`);
+    i = end - 1;
+  }
+  return out;
 }
 
 // Failure list: requested models replace served ones, mixed usage looks single,
@@ -506,6 +627,12 @@ export function resumeProblems(earlier, now) {
     if ((e?.endpoint ?? null) !== (w?.endpoint ?? null)) out.push(`${n}: the model endpoint differs from the run's: the settings file names another base URL or another key than when the run started`);
   }
   same("reviewer web access", earlier.review?.web, now.review?.web);
+  // A run made before --intent existed passed none.
+  same("stated intent", earlier.review?.intent ?? "off", now.review?.intent ?? "off");
+  // A run made before --stages, or without it, passed none.
+  same("review mode (--stages)", earlier.review?.stages ?? null, now.review?.stages ?? null);
+  // A run made before --reviewer-effort, or without it, passed none.
+  same("reviewer effort (--reviewer-effort)", earlier.review?.effort ?? null, now.review?.effort ?? null);
   same("review timeout in seconds", earlier.review?.timeoutSeconds, now.review?.timeoutSeconds);
   // The tools folder a model review reads its scanners from.
   same("install root", earlier.review?.installRoot, now.review?.installRoot);
@@ -517,6 +644,8 @@ export function resumeProblems(earlier, now) {
   same("split file hash", earlier.splitHash ?? null, now.splitHash ?? null);
   same("comparison release", earlier.release, now.release);
   same("subset", earlier.subset ?? null, now.subset ?? null);
+  same("purpose", earlier.purpose ?? null, now.purpose ?? null);
+  same("seenDiagnostic", earlier.seenDiagnostic ?? false, now.seenDiagnostic ?? false);
   if (earlier.cases !== undefined || now.cases !== undefined) same("cases", earlier.cases, now.cases);
   if (earlier.configs !== undefined || now.configs !== undefined) same("configurations", earlier.configs, now.configs);
   if (earlier.repeat !== undefined || now.repeat !== undefined) same("repeats", earlier.repeat, now.repeat);
@@ -543,7 +672,8 @@ function gitOut(dir, args, env) {
 
 // The commit, the tree the work tree holds now (every file git sees, staged
 // or not, untracked included, through a temporary index so the real one is
-// not touched), the commit's own tree, and whether the two differ.
+// not touched; a run's own records, which no build reads, stay as
+// committed), the commit's own tree, and whether the two differ.
 export function treeState(dir) {
   const env = {};
   for (const [k, v] of Object.entries(process.env)) if (!k.startsWith("GIT_") && v !== undefined) env[k] = v;
@@ -552,7 +682,7 @@ export function treeState(dir) {
   let tree;
   try {
     gitOut(dir, ["read-tree", "HEAD"], withIndex);
-    gitOut(dir, ["add", "-A"], withIndex);
+    gitOut(dir, ["add", "-A", "--", ".", ...RUN_RECORDS.map((p) => `:(exclude)${p}`)], withIndex);
     tree = gitOut(dir, ["write-tree"], withIndex);
   } finally {
     rmSync(temp, { recursive: true, force: true });
@@ -603,7 +733,7 @@ export { codexModelFrom } from "./reviewers.mjs";
 function doctorReport(cli, name, dir, env) {
   let stdout;
   try {
-    stdout = execFileSync(process.execPath, [cli, "doctor", "--json", "--cwd", dir], { env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    stdout = execFileSync(process.execPath, [cli, "doctor", "--json", "--cwd", dir], { env: { ...env, OPENQODEX_TELEMETRY: "0" }, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
   } catch (error) {
     // The doctor exits 2 when git or the folder is wrong, after printing its report.
     stdout = error.stdout ?? "";

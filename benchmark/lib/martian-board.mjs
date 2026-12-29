@@ -67,13 +67,16 @@
 //    also admits its pinned clean local build, explicitly labelled local.
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { PACKAGE_NAME } from "./package.mjs";
+import { REGISTRY, npmRegistryAnswer, verifyNpmRelease } from "./package.mjs";
 import { benchRoot } from "./cases.mjs";
 import { comparisonRelease } from "./comparison.mjs";
 import { boardReview, martianReviewConversion, readAttempts, readBoardReviews } from "./board-reviews.mjs";
 import { hashFolder, sha256 } from "./index.mjs";
-import { canonical, martianFindings, martianGolden, population, readMartianEvaluation } from "./score.mjs";
+import { repeatRange } from "./noise.mjs";
+import { canonical, martianFindings, martianGolden, readMartianEvaluation, reviewPopulation } from "./score.mjs";
 import { martianTruth, truthHashOf } from "./suites.mjs";
+
+export { REGISTRY, npmRegistryAnswer };
 
 const BOARDS = JSON.parse(readFileSync(new URL("../outside/boards.json", import.meta.url), "utf8"));
 export const MARTIAN_BOARD = Object.freeze({ repo: BOARDS.boards.martian.repo, commit: BOARDS.boards.martian.commit, source: BOARDS.boards.martian.source });
@@ -88,39 +91,16 @@ const SEPARATOR = "\n\n---\n\n";
 
 // ---------- the release gate ----------
 
-// The npm registry, at its fixed address.
-export const REGISTRY = "https://registry.npmjs.org";
-const firstLine = (error) => String(error?.message ?? error).split("\n")[0];
-
-/** The registry's record of openqodex at `version` (its dist holds the integrity). */
-export async function npmRegistryAnswer(version) {
-  const r = await fetch(`${REGISTRY}/${PACKAGE_NAME}/${encodeURIComponent(version)}`, { headers: { accept: "application/json" }, redirect: "error", signal: AbortSignal.timeout(30_000) });
-  if (!r.ok) throw new Error(`it answered ${r.status} for ${PACKAGE_NAME}@${version}`);
-  return r.json();
-}
-
 /**
  * The release a run's manifest makes it, checked: { release, package }, or
  * a thrown refusal ("refused: ..."). `registry(version)` answers as the npm
- * registry does (npmRegistryAnswer).
+ * registry does (lib/package.mjs npmRegistryAnswer).
  */
 export async function releaseGate(manifest, { registry = npmRegistryAnswer, root = benchRoot } = {}) {
-  if (manifest?.smoke === true) throw new Error("refused: the run is a smoke run, which checks the runner and is never a measurement; nothing of it goes to a board, and it never reads a held-out case");
-  const release = manifest?.release;
-  if (typeof release !== "string" || release.trim() === "") throw new Error("refused: the run is not a release run (its manifest names no release). Every Martian case is held out, and only a release run's samples are converted, the one way their golden comments are read");
-  const p = manifest.package ?? null;
-  if (p?.spec === "local") return comparisonRelease(manifest, { root });
-  const named = p === null ? "no package record" : p.spec === "local" ? `the local build${p.commit ? ` at ${String(p.commit).slice(0, 12)}` : ""}` : `${p.spec ?? "an unnamed package"} (${p.name ?? "no name"}@${p.version ?? "no version"})`;
-  if (p === null || p.spec !== `npm:${release}` || p.name !== PACKAGE_NAME || p.version !== release) throw new Error(`refused: the run names the release ${release}, but it reviewed ${named}, not ${PACKAGE_NAME}@${release} from npm (run.mjs --package npm:${release}); a release run reviews the published package of its release, and a local build is never one`);
-  if (!/^[0-9a-f]{64}$/.test(String(p.sha256)) || !String(p.integrity).startsWith("sha512-") || p.registryIntegrity !== p.integrity) throw new Error(`refused: the run's package record of ${PACKAGE_NAME}@${release} does not hold a tarball sha256 and a sha512 integrity that equals the one the registry gave when it was fetched`);
-  let answer;
-  try {
-    answer = await registry(release);
-  } catch (error) {
-    throw new Error(`refused: the npm registry (${REGISTRY}) could not confirm ${PACKAGE_NAME}@${release}: ${firstLine(error)}`);
+  if (manifest?.smoke !== true && typeof manifest?.release === "string" && manifest.release.trim() !== "" && manifest?.package?.spec === "local") {
+    return comparisonRelease(manifest, { root });
   }
-  if (answer?.name !== PACKAGE_NAME || answer?.version !== release || answer?.dist?.integrity !== p.integrity) throw new Error(`refused: the npm registry (${REGISTRY}) gives ${answer?.name}@${answer?.version} the integrity ${answer?.dist?.integrity}, and the run's package record of ${PACKAGE_NAME}@${release} holds ${p.integrity}; the run did not review the published build of its release`);
-  return { release, package: p };
+  return verifyNpmRelease(manifest, { registry });
 }
 
 /**
@@ -147,7 +127,14 @@ const flat = (s) => (typeof s === "string" ? s.replace(/`{3,}/g, "`").replace(/\
 /** One finding as the one paragraph Martian's extraction reads. */
 export function martianBody(f) {
   const title = flat(f.title);
-  return `${/[.!?]$/.test(title) ? title : `${title}.`} ${flat(f.problem)} ${flat(f.consequence)} Fix: ${flat(f.fix)}`;
+  const problem = flat(f.problem);
+  const consequence = flat(f.consequence);
+  const fix = flat(f.fix);
+  const parts = [/[.!?]$/.test(title) ? title : `${title}.`];
+  if (problem) parts.push(problem);
+  if (consequence) parts.push(consequence);
+  if (fix) parts.push(`Fix: ${fix}`);
+  return parts.join(" ");
 }
 
 // ---------- which finding a candidate came from ----------
@@ -264,6 +251,48 @@ export function martianEvaluations({ data, candidates, dedup, evaluations, total
   return { tools, problems: typeof totals?.beta === "number" ? [] : ["score_profiles gave no beta"] };
 }
 
+// The golden categories Martian's Core profile counts (score_profiles.py
+// 19-25), as lib/score.mjs readMartianEvaluation checks the official core.
+const MARTIAN_CORE = new Set(["bug", "security", "concurrency", "data", "api", "perf", "test_gap", "doc_defect"]);
+
+/**
+ * The Core totals of one evaluation (martianEvaluations) recomputed over the
+ * cases `keep` names (case names), with the official rules: TP and FN over
+ * the core golden comments of those cases, FP the distinct (pull request,
+ * candidate text) official false positives of those cases. `data` is
+ * benchmark_data.json. On every case it equals the official Core totals.
+ */
+export function martianCoreOn(evaluation, data, keep) {
+  const names = new Set(keep);
+  const kept = new Set(Object.entries(data).filter(([, e]) => names.has(e.openqodex?.case)).map(([url]) => url));
+  const golden = Object.entries(data).filter(([url]) => kept.has(url)).flatMap(([, e]) => martianGolden(e.openqodex.caseId, martianTruth({ comments: e.golden_comments ?? [] })));
+  const found = new Set(evaluation.matches.filter((m) => m.verdict === "match").map((m) => m.goldenId));
+  const core = golden.filter((g) => MARTIAN_CORE.has(g.rawCategory));
+  const tp = core.filter((g) => found.has(g.goldenId)).length;
+  const fn = core.length - tp;
+  const fp = new Set(evaluation.candidates.filter((c) => c.officialFp && kept.has(c.prUrl)).map((c) => JSON.stringify([c.prUrl, c.extractedText]))).size;
+  const precision = tp + fp === 0 ? 0 : tp / (tp + fp);
+  const recall = tp + fn === 0 ? 0 : tp / (tp + fn);
+  const f1 = precision + recall === 0 ? 0 : (2 * precision * recall) / (precision + recall);
+  return { cases: kept.size, tp, fp, fn, precision, recall, f1 };
+}
+
+/** The Martian cases the split's exposure block marks unexposed ("none"), by name. */
+export const unexposedCases = (split) => Object.entries(split?.exposure?.cases ?? {}).filter(([, e]) => e.reasons.length === 1 && e.reasons[0] === "none").map(([name]) => name).sort();
+
+/** One line per tool: the Core score on all cases and on the unexposed cases, side by side. */
+export function martianSideBySide(tools, data, split) {
+  const unexposed = unexposedCases(split);
+  const all = Object.values(data).map((e) => e.openqodex?.case);
+  const show = (c) => `precision ${c.precision.toFixed(3)}, recall ${c.recall.toFixed(3)}, F1 ${c.f1.toFixed(3)} on ${c.cases} cases`;
+  return tools.map((t) => {
+    if (!t.evaluation) return { tool: t.tool, all: null, unexposed: null, line: `  ${t.tool}: not scored` };
+    const a = martianCoreOn(t.evaluation, data, all);
+    const u = martianCoreOn(t.evaluation, data, unexposed);
+    return { tool: t.tool, all: a, unexposed: u, line: `  ${t.tool}: all ${show(a)}; unexposed ${show(u)}` };
+  });
+}
+
 /** Check saved reviews and frozen truth hashes; never read pinned truth or work/. */
 export function readMartianOutside(folder, jobs, specs, options = {}) {
   const out = join(folder, "outside", "martian");
@@ -274,6 +303,8 @@ export function readMartianOutside(folder, jobs, specs, options = {}) {
   const manifestBytes = readFileSync(join(folder, "manifest.json"));
   const manifest = JSON.parse(manifestBytes.toString("utf8"));
   const need = (ok, why) => { if (!ok) throw new Error(`Martian ${why}`); };
+  need(manifest.seenDiagnostic !== true, "manifest is a seen-diagnostic run, never a board result");
+  need(convert.diagnostic === undefined && convert.seenDiagnostic !== true && convert.publishable !== false, "convert.json is a diagnostic, never a board result");
   need(convert.manifestSha256 === sha256(manifestBytes), "manifest sha256 differs from this run's manifest hash");
   const pin = BOARDS.boards.martian;
   const model = BOARDS.deployments[pin.judge.deployment].id;
@@ -281,6 +312,7 @@ export function readMartianOutside(folder, jobs, specs, options = {}) {
   need(manifest.suite === "martian" && convert.splitHash === manifest.splitHash, "suite or split hash differs from this run");
   if (!existsSync(join(out, "eval.json"))) throw new Error(`${out} holds no eval.json; judge the run first (benchmark/outside/boards/martian.sh <run>)`);
   const evaluated = read("eval.json");
+  need(evaluated.diagnostic === undefined && evaluated.seenDiagnostic !== true && evaluated.publishable !== false, "eval.json is a diagnostic, never a board result");
   need(evaluated.version === 1 && evaluated.board === "martian" && evaluated.repo === pin.repo && evaluated.commit === pin.commit && evaluated.judge?.deployment === model, "evaluation board commit or judge differs from boards.json");
   need(Array.isArray(evaluated.problems) && evaluated.problems.length === 0, `evaluation has problems: ${evaluated.problems?.join("; ") ?? "no problem list"}`);
   const data = read("benchmark_data.json");
@@ -295,7 +327,7 @@ export function readMartianOutside(folder, jobs, specs, options = {}) {
     need(Array.isArray(data[url].golden_comments) && truthHashOf(martianTruth({ comments: data[url].golden_comments }).items) === c.truthHash, `${c.id}: golden comments differ from the frozen truth hash`);
   }
   const golden = entries.flatMap((e) => martianGolden(e.openqodex.caseId, martianTruth({ comments: e.golden_comments })));
-  const planned = population(manifest, readAttempts(folder));
+  const planned = reviewPopulation(manifest, readAttempts(folder));
   need(planned.problems.length === 0, planned.problems.join("; "));
   const reviews = planned.jobs.map(boardReview);
   const expected = [...new Set(jobs.map((j) => boardToolName(j.config, j.repeat)))].sort();
@@ -328,6 +360,7 @@ export function readMartianOutside(folder, jobs, specs, options = {}) {
     }
     need(record?.evaluation === `${t.tool}/evaluation.json` && record.problems?.length === 0, `${t.tool}: evaluation is missing or has problems`);
     const evaluation = read(`${t.tool}/evaluation.json`);
+    need(evaluation.diagnostic === undefined && evaluation.publishable !== false, `${t.tool}: evaluation.json is a diagnostic, never a board result`);
     need(evaluation.toolName === t.tool && evaluation.config === t.config && evaluation.repeat === t.repeat && evaluation.board?.repo === pin.repo && evaluation.board?.commit === pin.commit && evaluation.judge?.model === model, `${t.tool}: evaluation tool or board pins differ`);
     const result = readMartianEvaluation(evaluation, { findings, golden, isNative: (f) => boardConfigOf(f.config) === "control" && boardToolName(f.config, f.repeat) === evaluation.toolName });
     need(canonical(record.core) === canonical(result.official.core), `${t.tool}: eval.json core summary differs from its evaluation`);
@@ -335,5 +368,6 @@ export function readMartianOutside(folder, jobs, specs, options = {}) {
     const candidates = result.candidates.map((c) => (typeof c.extractedText === "string" ? { ...c, extractedText: c.extractedText.replace(/\s*\u2014\s*/g, ", ") } : c));
     perTool[t.tool] = { config: t.config, boardConfig: t.boardConfig, repeat: t.repeat, official: result.official, ours: result.ours, candidates, matches: result.matches, empty };
   }
-  return { board: { repo: pin.repo, commit: pin.commit }, judge: evaluated.judge, profile: "core", perTool, evidenceHash: hashFolder(folder, paths).listHash };
+  // Core F1 across the repeats, per configuration: descriptive, not the cluster interval.
+  return { board: { repo: pin.repo, commit: pin.commit }, judge: evaluated.judge, profile: "core", perTool, range: repeatRange("martian", perTool), evidenceHash: hashFolder(folder, paths).listHash };
 }

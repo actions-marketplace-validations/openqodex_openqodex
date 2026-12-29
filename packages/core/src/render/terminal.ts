@@ -3,14 +3,14 @@ import type { ImpactEdge, Report, ReportFinding } from "../types.js";
 import {
   SEVERITIES_DESC,
   candidateLocation,
+  countLines,
   coverageLine,
   display,
+  everyPlace,
   findingTitle,
   firstLine,
-  location,
   lowConfidenceReason,
-  observationsOmittedLine,
-  orderObservations,
+  openQuestion,
   orderPossible,
   sourceLabel,
   verdictLine,
@@ -18,11 +18,12 @@ import {
 
 // Every value that came from a scanner or the agent goes through `display`
 // before the renderer adds its own colour codes.
-function findingLines(f: ReportFinding, c: ReturnType<typeof pc.createColors>, observation = false): string[] {
-  const title = observation ? findingTitle(f) : f.title;
-  const lines = [`  ${c.bold(display(location(f)))}  ${display(title)}`];
+function findingLines(f: ReportFinding, c: ReturnType<typeof pc.createColors>, possible = false): string[] {
+  const title = possible ? findingTitle(f) : f.title;
+  const lines = [`  ${c.bold(display(everyPlace(f)))}  ${display(title)}`];
   const desc = display(firstLine(f.description));
   if (desc) lines.push(`    ${desc}`);
+  if (possible) lines.push(`    Open question: ${display(openQuestion(f))}`);
   // A finding from the agent's own reading has no source to name.
   if (f.source !== null || f.origin !== "agent") lines.push(`    ${c.dim(display(sourceLabel(f)))}`);
   return lines;
@@ -56,7 +57,13 @@ export function impactLine(report: Report): string | null {
 export function renderTerminal(report: Report, opts: { color: boolean }): string {
   const c = pc.createColors(opts.color);
   const verdict = verdictLine(report);
-  const out: string[] = [report.verdict === "blocked" ? c.red(c.bold(verdict)) : c.green(c.bold(verdict))];
+  const out: string[] = [
+    report.verdict === "blocked"
+      ? c.red(c.bold(verdict))
+      : report.verdict === "incomplete"
+        ? c.yellow(c.bold(verdict))
+        : c.green(c.bold(verdict)),
+  ];
   if (report.reviewed_by) out.push(display(report.reviewed_by));
   const risk = impactLine(report);
   if (risk) out.push(display(risk));
@@ -69,20 +76,14 @@ export function renderTerminal(report: Report, opts: { color: boolean }): string
     for (const f of group) out.push(...findingLines(f, c));
   }
 
-  const observations = orderObservations(report);
-  const omitted = observationsOmittedLine(report);
-  if (observations.length > 0 || omitted) {
-    out.push("", "Observations (do not count toward the verdict):");
-    for (const f of observations) out.push(...findingLines(f, c, true));
-    if (omitted) out.push(omitted);
-  }
-
   const possible = orderPossible(report);
   if (possible.length > 0) {
     // wording: session
-    out.push("", "Possible issues (not counted, confidence under the floor)");
+    out.push("", "Possible issues (not counted)");
     for (const f of possible) out.push(...findingLines(f, c, true));
   }
+  const counts = countLines(report);
+  if (counts.length > 0) out.push("", ...counts);
 
   if (report.outside_change.length > 0) {
     out.push("", "Outside the changed lines (not counted)");
@@ -107,8 +108,8 @@ export function renderTerminal(report: Report, opts: { color: boolean }): string
       out.push(`  ${display(l.file_path)}  ${display(l.title)} (confidence ${l.confidence}, floor ${l.floor})${lowConfidenceReason(l)}`);
     }
   }
-  if (report.not_reviewed_paths.length > 0) {
-    out.push("", `Not reviewed, change too large: ${display(report.not_reviewed_paths.join(", "))}`);
+  if (report.base.ref === "all" && report.not_reviewed_paths.length > 0) {
+    out.push("", `Not reviewed: ${report.not_reviewed_paths.length} ${report.not_reviewed_paths.length === 1 ? "file" : "files"}, over 5 MB, links or unreadable: ${display(report.not_reviewed_paths.join(", "))}`);
   }
   out.push("", c.dim(coverageLine(report.scanners)));
   return `${out.join("\n")}\n`;

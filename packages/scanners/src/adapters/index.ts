@@ -53,14 +53,18 @@ export type Adapter = {
   // changed lines, for adapters that choose between places to anchor a
   // finding. `scratch`: where the run may write (scratch.ts); an adapter
   // makes its temporary folders and caches there and nowhere else.
+  // `timeoutMs`: optional upper bound in milliseconds for adapters that cap
+  // their own timeout.
   run(args: {
     repoDir: string;
     changedPaths: string[];
     treePaths?: string[];
     tool: ResolvedTool | null;
     coverage?: DiffCoverage;
+    baseText?: (path: string) => Promise<string | null>;
     facts: RepoFacts;
     scratch: Scratch;
+    timeoutMs?: number;
   }): Promise<AdapterResult>;
 };
 
@@ -116,17 +120,20 @@ export const ADAPTERS: readonly Adapter[] = [
 
 // The settings and ignore files each scanner really reads from the scanned
 // tree, as the adapter runs it. A change to one can hide that scanner's
-// findings, so the runner notes it. `path` with no folder and `anyFolder`
-// false: only the copy at the repository root (the scanner's working folder
-// or the adapter's own lookup). `anyFolder`: that name in any folder, which
-// the tool finds by walking up from the scanned file. `reader`: a file the
-// scanner shares with other tools (pyproject.toml, setup.cfg), which counts
-// only when what the scanner reads from it differs between the base and the
-// head, as shared-settings.ts reads it.
-// Not listed: oxlint, rubocop, brakeman, golangci, checkov, tflint and
-// kube-linter run on settings of their own; kubeconform reads no settings
-// file; bandit reads `.bandit` only with -r, which the adapter never passes
-// (it names the files).
+// findings, so the runner notes it. `path` with `anyFolder` unset: only that
+// exact relative path from the repository root (the scanner's working folder
+// or the adapter's own lookup). `anyFolder: true`: that relative path at the
+// repository root or inside any subfolder (`<dir>/<path>`), such as a tool
+// that walks up from a file or reads a path relative to each project root.
+// `reader`: a file the scanner shares with other tools (pyproject.toml,
+// setup.cfg), which counts only when what the scanner reads from it differs
+// between the base and the head, as shared-settings.ts reads it.
+// Not listed: oxlint, rubocop, golangci, checkov, tflint and kube-linter run
+// on settings of their own; shellcheck runs with --norc; kubeconform reads no
+// settings file; bandit reads `.bandit` only with -r, which the adapter never
+// passes (it names the files). brakeman's `config/brakeman.yml` stays
+// overridden by `-c`, while `config/brakeman.ignore` is read from each Rails
+// app root.
 export type SettingsFile = { path: string; anyFolder?: true; reader?: SettingsReader };
 
 export const SETTINGS_FILES: Partial<Record<BuiltinScanner, readonly SettingsFile[]>> = {
@@ -138,8 +145,6 @@ export const SETTINGS_FILES: Partial<Record<BuiltinScanner, readonly SettingsFil
   ruff: [{ path: "ruff.toml", anyFolder: true }, { path: ".ruff.toml", anyFolder: true }, { path: "pyproject.toml", anyFolder: true, reader: ruffPyproject }],
   // hadolint, run from the repository root.
   hadolint: [{ path: ".hadolint.yaml" }, { path: ".hadolint.yml" }],
-  // shellcheck looks from each script's folder upwards.
-  shellcheck: [{ path: ".shellcheckrc", anyFolder: true }, { path: "shellcheckrc", anyFolder: true }],
   // osv-scanner reads the one beside each lockfile.
   "osv-scanner": [{ path: "osv-scanner.toml", anyFolder: true }],
   // actionlint finds .github from the repository root.
@@ -163,4 +168,15 @@ export const SETTINGS_FILES: Partial<Record<BuiltinScanner, readonly SettingsFil
   ],
   // trivy.ts hands trivy the ignore list at the repository root.
   trivy: [{ path: ".trivyignore" }],
+  // brakeman.ts runs brakeman inside each Rails app folder without -i, so
+  // brakeman loads config/brakeman.ignore relative to that app root.
+  brakeman: [{ path: "config/brakeman.ignore", anyFolder: true }],
 };
+
+export function matchesSettingsFile(filePath: string, file: SettingsFile): boolean {
+  return filePath === file.path || (file.anyFolder === true && filePath.endsWith(`/${file.path}`));
+}
+
+export function isSettingsFilePath(filePath: string): boolean {
+  return Object.values(SETTINGS_FILES).some((files) => files.some((f) => matchesSettingsFile(filePath, f)));
+}

@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { afterAll, expect, it } from "vitest";
 import { benchRoot } from "../lib/cases.mjs";
 import { boardReview, greptileInput } from "../lib/board-reviews.mjs";
-import { entryProblems, hashFolder, sha256 } from "../lib/index.mjs";
+import { acceptedProblems, acceptedRecord, boardHash, entryProblems, groupKeys, hashFolder, sha256 } from "../lib/index.mjs";
 import { BOARDS, outsideProblems } from "../lib/outside-boards.mjs";
 import { readGreptileOutside } from "../lib/greptile-board.mjs";
 import { boardConfigOf, boardToolName, martianEvaluations, readMartianOutside } from "../lib/martian-board.mjs";
@@ -18,7 +18,7 @@ import { ALLOWED, packageRun, publishRun } from "../publish-run.mjs";
 import { convertRun } from "../outside/convert/martian.mjs";
 import { loadRun, scoreRun } from "../score.mjs";
 import { removeTempDirs, tempDir } from "../../tests/temp-dirs.mjs";
-import { CLAUDE, FIXTURES, MODEL, convertOpts, finding, fixturePlan, fixtureReport, report, savedRun, suite } from "./martian-board-fixture.mjs";
+import { CLAUDE, FIXTURES, MODEL, convertOpts, finding, fixturePlan, fixtureReport, report, savedRegistry, savedRun, suite } from "./martian-board-fixture.mjs";
 import { boardSuiteFixture } from "./board-suite-fixture.mjs";
 
 afterAll(removeTempDirs);
@@ -30,7 +30,7 @@ const tool = "openqodex-cli-claude-r1";
 const boardPath = (folder, board, path) => join(folder, "outside", board, path);
 const boardOptions = new Map();
 const readBlock = (folder, board) => { const run = loadRun(folder); return BOARDS[board](folder, scoreRun(run).jobs, run.specs, boardOptions.get(folder)); };
-const options = (folder) => ({ boardOptions: boardOptions.get(folder), runs: tempDir("oq-outside-index-"), out: tempDir("oq-outside-asset-"), env: { OPENQODEX_BENCH_MODEL_ENV: join(benchRoot, "test/fixtures/no-model.env") }, dryRun: true, writeIndex: true });
+const options = (folder) => ({ boardOptions: boardOptions.get(folder), runs: join(tempDir("oq-outside-index-"), "runs"), out: tempDir("oq-outside-asset-"), env: { OPENQODEX_BENCH_MODEL_ENV: join(benchRoot, "test/fixtures/no-model.env") }, dryRun: true, writeIndex: true, registry: savedRegistry });
 const greptileBlock = (folder) => readGreptileOutside(folder, read(join(folder, "manifest.json")).jobs, {}, boardOptions.get(folder));
 
 async function martianRun({ native = null, empty = false, accessLog } = {}) {
@@ -40,7 +40,7 @@ async function martianRun({ native = null, empty = false, accessLog } = {}) {
   const name = native === null ? tool : "claude-code-control-r1";
   const plan = { [`${config}/1`]: native === null ? fixturePlan()[`${MODEL}/1`] : Object.fromEntries([...ctx.ids.keys()].map((c) => [c, { reviewer: "control", status: "complete", nativeBody: native }])) };
   if (empty) plan[`${config}/1`] = Object.fromEntries([...selected.ids.keys()].map((c, i) => [c, i === 0 ? { reviewer: "control", status: "failed", nativeBody: "", failure: "No saved native review" } : "unstarted"]));
-  const saved = await savedRun(selected, { configs: [config], plan, settings: { path: "laptop", build: { commit: "a".repeat(40), short: "aaaaaaa", dirty: false }, reviewers: { claude: { version: "fixture", model: "fixture" } } } });
+  const saved = await savedRun(selected, { configs: [config], plan, settings: { path: "laptop", reviewers: { claude: { version: "fixture", model: "fixture" } } } });
   const folder = join(dirname(saved), "2026-10-11-aaaaaaa");
   renameSync(saved, folder);
   boardOptions.set(folder, { root: ctx.root, cache: ctx.cache });
@@ -75,7 +75,7 @@ function greptileRun({ held = false, comments = true, caseCount = 50 } = {}) {
   write(join(folder, "cases", `${first.name}.json`), specCopy(c, truthOf(c, ctx)));
   const rep = report({ findings: comments ? [finding(held ? { fix: " " } : {})] : [] });
   const dir = attemptDir(folder, jobs[0], 1);
-  write(join(dir, "sample.json"), sampleRecord({ job: jobs[0], attempt: 1, result: { code: 0, wallMs: 1 }, report: rep, startedAt: "2026-10-24T00:00:00Z" }));
+  write(join(dir, "sample.json"), sampleRecord({ usageRecord: { calls: [{ model: "claude-opus-5-5" }] }, job: jobs[0], attempt: 1, result: { code: 0, wallMs: 1 }, report: rep, startedAt: "2026-10-24T00:00:00Z" }));
   write(join(dir, "report/report.json"), rep);
   write(join(folder, "manifest.json"), manifest);
   const manifestSha256 = sha256(readFileSync(join(folder, "manifest.json")));
@@ -297,7 +297,7 @@ it("Greptile reads back the saved input when one tool plans both cases and anoth
   const rep = report({ findings: [finding()] });
   for (const job of jobs) {
     const dir = attemptDir(folder, job, 1);
-    write(join(dir, "sample.json"), sampleRecord({ job, attempt: 1, result: { code: 0, wallMs: 1 }, report: rep, startedAt: "2026-10-24T00:00:00Z" }));
+    write(join(dir, "sample.json"), sampleRecord({ usageRecord: { calls: [{ model: "claude-opus-5-5" }] }, job, attempt: 1, result: { code: 0, wallMs: 1 }, report: rep, startedAt: "2026-10-24T00:00:00Z" }));
     write(join(dir, "report/report.json"), rep);
   }
   const input = greptileInput(folder, "greptile", ctx);
@@ -449,6 +449,11 @@ it("a control evaluation reads through the native source without four sentences"
   expect(readBlock(folder, "martian").perTool["claude-code-control-r1"].ours.findings).toEqual({ sent: 3, matched: 3 });
 });
 
+it("a Martian block carries the core F1 range of its repeats beside perTool, not only each repeat's tool (O9)", async () => {
+  const { folder } = await martianRun({ native: "", empty: true });
+  expect(readBlock(folder, "martian").range).toEqual({ control: { metric: "f1", profile: "core", repeats: 1, min: 0, mean: 0, max: 0 } });
+});
+
 it("Martian keeps the reasons every unreviewed case was sent empty", async () => {
   const { folder } = await martianRun({ native: "", empty: true });
   const t = readBlock(folder, "martian").perTool["claude-code-control-r1"];
@@ -589,4 +594,24 @@ it("repeated outside flags and all preserve every requested board during an in-p
     expect(after).toEqual(rest);
     expect(result.stdout).toContain("Martian");
   }
+});
+
+it("accepting a Martian package run and refreshing its outside.martian block keeps package pointer fields valid", async () => {
+  const { folder } = await martianRun();
+  const opts = options(folder);
+  const index = dirname(opts.runs);
+  const first = await publishRun(folder, opts);
+  expect(entryProblems(first.entry)).toEqual([]);
+  expect(first.entry.outside?.martian).toBeDefined();
+  const acceptedEntry = { ...first.entry, scannersComplete: true, accepted: true, acceptedAt: "2026-11-29T00:00:00.000Z", acceptedBy: "Sid" };
+  delete acceptedEntry.outside;
+  write(first.written, acceptedEntry);
+  const key = groupKeys(acceptedEntry)[0].key;
+  const beforeRec = acceptedRecord(acceptedEntry);
+  write(join(index, "accepted.json"), { version: 1, ...beforeRec, groups: { [key]: beforeRec } });
+  const refreshed = await publishRun(folder, { ...opts, dryRun: false, writeIndex: true });
+  const pointer = read(join(index, "accepted.json"));
+  expect(pointer.boardHash).toBe(boardHash(refreshed.entry));
+  expect("commit" in pointer).toBe(false);
+  expect(acceptedProblems(pointer, new Map([[refreshed.entry.runId, refreshed.entry]]))).toEqual([]);
 });

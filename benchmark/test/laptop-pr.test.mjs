@@ -14,13 +14,16 @@
 // 6. Pull request reviews lose the planted path's graph and web options.
 // 7. The flags still refuse laptop reviewers for pull request cases.
 // 8. Build validation hides a development case's missing cached truth.
+// 9. A reviewer with web tools opens the pull request it reviews and reads
+//    the comments it is scored on (issue 193), in any suite of public pull
+//    requests, whichever flag names the suite.
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { repoRoot } from "../lib/cases.mjs";
 import { laptopReviewArgs, planJobs, runManifest, sampleRecord } from "../lib/runner.mjs";
-import { aacrTruth, listCases, readCase, specCopy } from "../lib/suites.mjs";
+import { SUITES, aacrTruth, listCases, readCase, specCopy } from "../lib/suites.mjs";
 import { loadRun, scoreRun } from "../score.mjs";
 import { removeTempDirs, tempDir } from "../../tests/temp-dirs.mjs";
 
@@ -52,6 +55,16 @@ describe("a laptop run of pull request cases", () => {
     expect(p.cacheMade).toBeNull();
   });
 
+  it("refuses web access in every suite of public pull requests, before it reads a case", () => {
+    const named = Object.keys(SUITES).map((suite) => ["--suite", suite]);
+    for (const which of [...named, ["--cases", c.id], ["--seen-diagnostic"]]) {
+      const p = run([...which, "--web", "on", "--reviewers", "claude", "--max-usd", "1", "--max-minutes", "20", "--dry-run"]);
+      expect(p.status, which.join(" ")).toBe(2);
+      expect(p.stderr.split("\n")[0], which.join(" ")).toMatch(/^--web on: .* public pull requests/);
+      expect(p.cacheMade, which.join(" ")).toBeNull();
+    }
+  });
+
   it("refuses missing development truth before checking the build", () => {
     const p = run(["--suite", "aacr", "--subset", "dev-smoke", "--reviewers", "claude", "--max-usd", "1", "--max-minutes", "20", "--cli", join(repoRoot, "benchmark/results/missing-cli.js"), "--dry-run"]);
     expect(p.status).toBe(2);
@@ -73,7 +86,7 @@ describe("a laptop run of pull request cases", () => {
     writeFileSync(join(out, "manifest.json"), JSON.stringify(runManifest({ startedAt: "t", settings, jobs })));
     // On the first accepted comment's lines, and elsewhere.
     const report = { version: 1, kind: "review", verdict: "passed", findings: [finding("src/app.ts", 11, "An off-by-one in the loop"), finding("src/other.ts", 3, "Unrelated")], outside_change: [], dropped: [], scanners: [], impact: { status: "ok", build: { durationMs: 100 } }, completion: { status: "complete", missing: [], reviewer: { duration_ms: 1000, rounds: 1, usage: { turns: 1, input_tokens: 10, output_tokens: 10, cost_usd: 0.25 } } } };
-    const sample = sampleRecord({ job, attempt: 1, result: { code: 0, wallMs: 1000 }, report, who: null, startedAt: "t", failure: null, stopped: null });
+    const sample = sampleRecord({ usageRecord: { calls: [{ model: "claude-opus-5-5" }] }, job, attempt: 1, result: { code: 0, wallMs: 1000 }, report, who: null, startedAt: "t", failure: null, stopped: null });
     writeFileSync(join(dir, "sample.json"), JSON.stringify(sample));
     writeFileSync(join(dir, "report", "report.json"), JSON.stringify(report));
     expect(sample).toMatchObject({ caseId: c.id, jobId: job.jobId, firstAttempt: true, reviewer: "claude", graph: "on", status: "complete", usage: { cost_usd: 0.25 } });

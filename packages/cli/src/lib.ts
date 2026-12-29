@@ -36,6 +36,7 @@ import {
 } from "@openqodex/graph";
 import {
   defaultLensDir,
+  LineSet,
   loadConfig,
   loadLensCatalog,
   parseConfig,
@@ -46,7 +47,7 @@ import {
   selectLenses,
   selectLensesForDiff,
 } from "@openqodex/core";
-import { reviewChange as reviewChangeAt, reviewerContract } from "@openqodex/review";
+import { deepenForReview, finderShare, reviewChange as reviewChangeAt, reviewerContract } from "@openqodex/review";
 import type { ReviewChangeInput, ReviewChangeOptions, Reviewer, ReviewResult } from "@openqodex/review";
 
 // Reviews one change in a host's clone with the host's model reviewer, in
@@ -54,7 +55,7 @@ import type { ReviewChangeInput, ReviewChangeOptions, Reviewer, ReviewResult } f
 // lenses, brief, checked answer, completion record). The run's manifest
 // names this package's version.
 export function reviewChange(input: ReviewChangeInput, reviewer: Reviewer, options: ReviewChangeOptions): Promise<ReviewResult> {
-  return reviewChangeAt(input, reviewer, options, __OPENQODEX_VERSION__);
+  return reviewChangeAt(input, reviewer, options, __OPENQODEX_VERSION__, new URL("./graph-worker.js", import.meta.url));
 }
 
 export {
@@ -99,6 +100,8 @@ export {
   selectLenses,
   selectLensesForDiff,
   defaultLensDir,
+  // changed-line intervals
+  LineSet,
   // the config parser
   parseConfig,
   loadConfig,
@@ -109,6 +112,9 @@ export {
   renderReview,
   // the reviewer contract's version
   reviewerContract,
+  // host helpers for server reviews
+  deepenForReview,
+  finderShare,
 };
 
 // The same functions grouped by what they belong to.
@@ -147,6 +153,7 @@ export type {
   Report,
   RunTimings,
   ReportFinding,
+  RuleCitation,
   Verdict,
   CompletionRecord,
   ModelCompletionRecord,
@@ -181,6 +188,9 @@ export type {
   ContextItem,
   ContextKind,
   Disagreement,
+  ReviewModeName,
+  AutoModeReason,
+  ReviewModeRecord,
 } from "@openqodex/core";
 export type { RunScannersResult, Recipe, Toolchain, PreinstallOptions, PreinstallResult, PreinstallTool } from "@openqodex/scanners";
 export type {
@@ -225,12 +235,19 @@ export type {
   // the budget
   Budget,
   AuthorizeRequest,
+  // opt-in host retry
+  HostRetryOptions,
+  RetryClassification,
   // reviewChange's input, options and result
   ReviewChangeInput,
   ReviewChangeOptions,
   ReviewResult,
   ReviewScope,
   ReviewStatus,
+  ReasonCode,
+  IncompleteCause,
+  IncompleteDetail,
+  NeighbourhoodStatus,
   ResultFinding,
   Disposition,
   CorrectionRound,
@@ -241,4 +258,9 @@ export type {
   ReviewerRole,
   ToolLogEntry,
   ModelReviewEvidence,
+  // host helpers
+  DeepenForReviewOptions,
+  DeepenForReviewResult,
+  FinderShareOptions,
+  IncrementalReasonKind,
 } from "@openqodex/review";

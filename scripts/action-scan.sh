@@ -5,7 +5,6 @@
 # pasted into the script:
 #   OPENQODEX_VERSION   the openqodex version to run
 #   BASE_SHA            the pull request's base commit, empty outside one
-#   BASE_REF            the pull request's base branch, empty outside one
 #   PUSH_BEFORE         a push event's previous commit (all zeros for a new ref)
 #   DEFAULT_BRANCH      the repository's default branch
 #   BLOCK_ON_SEVERITY   empty, or a severity name
@@ -185,6 +184,23 @@ for runtime in ruby gem go uv xz; do
 done
 PATH="${links}:${BOOTSTRAP_PATH}"
 export PATH
+# Keyed providers are the developer's own: a runner's never get the code,
+# whatever its OpenQodex home defines.
+OPENQODEX_PROVIDERS=0
+export OPENQODEX_PROVIDERS
+# Antigravity is off in the Action unless the workflow asks for it: a
+# self-hosted runner may have agy on PATH. Same on/off rule as
+# OPENQODEX_TELEMETRY: only 1, on or true turns it on.
+if [ -z "${OPENQODEX_ANTIGRAVITY-}" ]; then
+  OPENQODEX_ANTIGRAVITY=0
+  export OPENQODEX_ANTIGRAVITY
+fi
+antigravity_on() {
+  case "$(printf '%s' "${OPENQODEX_ANTIGRAVITY-}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')" in
+    1 | on | true) return 0 ;;
+    *) return 1 ;;
+  esac
+}
 
 # While a program's output goes to the job log, the runner reads no workflow
 # command in it: the output sits between ::stop-commands::<token> and
@@ -224,35 +240,6 @@ elif [ "$EVENT_NAME" = "push" ] && is_sha "$PUSH_BEFORE"; then
 fi
 no_base=""
 [ -n "$base" ] || no_base=" This event gives no base to measure the change from, so OpenQodex uses its default scope."
-
-# Review mode or scan mode. `note` is the one line that says, in scan mode,
-# why there is no review or how to turn it on. The review never runs on
-# pull_request_target: that event hands the repository's secrets to a
-# workflow run on code from forks.
-mode=scan
-review_status=off
-note=""
-if [ "$REVIEW" = "off" ]; then
-  note="The review is off: the workflow sets review: off."
-elif [ "$EVENT_NAME" = "pull_request_target" ]; then
-  note="The review never runs on pull_request_target, which hands the repository's secrets to code from forks, so this job runs the scanners only."
-elif [ "$EVENT_NAME" != "pull_request" ] && [ "$EVENT_NAME" != "push" ]; then
-  note="The review runs on pull_request and push events only, so this job runs the scanners only."
-elif [ -n "$key" ] || [ "$REVIEW" = "required" ]; then
-  mode=review
-else
-  note="To run the full review in this job, set ANTHROPIC_API_KEY on this step from a repository secret; GitHub gives no secrets to a pull request from a fork."
-fi
-
-if [ "${OPENQODEX_STEP-}" = "plan" ]; then
-  :
-elif [ "$mode" = "review" ]; then
-  if [ -n "$key" ]; then who="on the repository's Anthropic API key"; else who="on this runner's Claude Code login"; fi
-  echo "OpenQodex review: this job runs the full review of the change, with Claude Code ${CLAUDE_CODE_VERSION} as the reviewer, ${who}.${no_base}"
-else
-  echo "OpenQodex scanners only: this job runs the scanners on the change and is not a review. The full review runs on your machine with openqodex review.${no_base}"
-  echo "$note"
-fi
 
 sarif=""
 err="${out_dir}/stderr.txt"
@@ -307,15 +294,18 @@ blob_to() {
   case "$mode" in 100644 | 100755) ;; *) return 1 ;; esac
   "$git_bin" cat-file blob "$sha" > "$3" 2>/dev/null
 }
+# The base is the event's base commit (BASE_SHA), never the branch tip: the
+# plan step and this step read the same commit, even when the base branch
+# moves between them.
 settings_commit=HEAD
 if { [ "$EVENT_NAME" = "pull_request" ] || [ "$EVENT_NAME" = "pull_request_target" ]; } && [ "$CONFIG_FROM" = "base" ]; then
   settings_commit=""
-  if ! plain_name "$BASE_REF"; then
-    echo "::warning title=OpenQodex config::the base branch name is not a plain branch name, so OpenQodex uses the built-in defaults"
-  elif ! forward "${out_dir}/fetch.txt" "$git_bin" fetch --no-tags --quiet origin "refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"; then
-    echo "::warning title=OpenQodex config::could not fetch the base branch, so OpenQodex uses the built-in defaults, not the pull request's config"
+  if ! is_sha "$BASE_SHA"; then
+    echo "::warning title=OpenQodex config::this event gives no base commit, so OpenQodex uses the built-in defaults"
+  elif ! "$git_bin" cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null && ! forward "${out_dir}/fetch.txt" "$git_bin" fetch --no-tags --quiet origin "$BASE_SHA"; then
+    echo "::warning title=OpenQodex config::could not fetch the base commit, so OpenQodex uses the built-in defaults, not the pull request's config"
   else
-    settings_commit="refs/remotes/origin/${BASE_REF}"
+    settings_commit="$BASE_SHA"
   fi
 fi
 if [ -n "$settings_commit" ]; then
@@ -385,7 +375,7 @@ const severities = r ? (r.findings || []).map((f) => f.severity).concat(complete
 const blocking = Boolean(r) && (r.verdict === "blocked" || (at >= 0 && severities.some((x) => order.indexOf(x) >= at)));
 const line = (x) => String(x).replace(/[\u0000-\u001f\u007f]+/g, " ").slice(0, 300);
 const report = r === null ? "none" : r === undefined ? "unreadable" : complete ? "complete" : "incomplete";
-const who = c.reviewer ? `${c.reviewer.driver} ${c.reviewer.version}` : s && s.driver ? `${s.driver} ${s.version}` : "";
+const who = c.reviewer ? (c.reviewer.driver ? `${c.reviewer.driver} ${c.reviewer.version}` : `${c.reviewer.provider || "model"} ${c.reviewer.model}`) : s && s.driver ? `${s.driver} ${s.version}` : "";
 const started = s ? (s.started === true ? "true" : "false") : "";
 const reasons = s && Array.isArray(s.reasons) ? s.reasons.join("; ") : "";
 process.stdout.write([report, blocking ? "1" : "0", line(who), line((c.missing || []).join("; ")), started, line(reasons)].join("\n") + "\n");
@@ -424,6 +414,10 @@ review_result() {
   elif [ "$report" = "none" ] && [ "$rc" = "2" ] && [ "$started" = "false" ]; then
     review_status=unavailable
     review_reason="${reasons:-no reviewer could start}"
+  elif [ "$report" = "none" ] && [ "$rc" = "2" ] && [ "$started" = "true" ] && [ -n "$reasons" ]; then
+    # A reviewer list whose every entry failed after one started.
+    review_status=incomplete
+    review_reason="$reasons"
   else
     if [ "$report" = "complete" ] || [ "$report" = "incomplete" ] || [ "$started" = "true" ]; then review_status=incomplete; else review_status=unavailable; fi
     review_reason="openqodex review stopped with exit code ${rc}"
@@ -472,6 +466,118 @@ for (const c of r.selection || []) if (c && c.wanted) process.stdout.write(`${li
   exit 0
 fi
 
+# The reviewers this job may start: the list (review.reviewers) of the
+# config file the review reads, from the same settings commit, as this
+# step's doctor reads it. `list` is known when doctor answered; `listed`
+# holds the list's tools in order, empty when it lists none; `keyed` counts
+# its keyed provider entries, which a runner never defines. A side by side
+# set (review.side_by_side) counts as part of the list, its seats first;
+# `seats` is how many it names, 0 without one. Without a
+# list, Claude Code alone, as before lists existed. When doctor gave no
+# answer (it failed, or the pinned openqodex is older than lists), the
+# review reads the list itself, and no reviewer is forced on it. Claude
+# Code needs the Anthropic key or a runner login; Codex needs a codex on
+# the runner's PATH that is logged in, since the Action installs none.
+list=""
+listed=""
+keyed=0
+seats=0
+if [ "$REVIEW" != "off" ] && { [ "$EVENT_NAME" = "pull_request" ] || [ "$EVENT_NAME" = "push" ]; }; then
+  set +e
+  npx_openqodex doctor --json "${config_args[@]}" > "${out_dir}/reviewers.json" 2> "${out_dir}/reviewers-stderr.txt"
+  set -e
+  read_list="$("$node_bin" -e '
+const fs = require("fs");
+let r;
+try { r = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); } catch { process.exit(1); }
+if (!r || !r.reviewers || typeof r.reviewers !== "object") process.exit(1);
+const set = Array.isArray(r.reviewers.side_by_side) ? r.reviewers.side_by_side : [];
+const entries = [...set, ...(r.reviewers.entries || [])];
+const tools = [...new Set(entries.map((e) => e && e.tool).filter((t) => t === "claude" || t === "codex" || t === "antigravity"))];
+const keyed = entries.filter((e) => e && typeof e.provider === "string").length;
+process.stdout.write(`${tools.join(" ")}\n${keyed}\n${set.length}\n`);
+' "${out_dir}/reviewers.json")" && list=known || read_list=""
+  tools="$(printf '%s\n' "$read_list" | sed -n 1p)"
+  keyed="$(printf '%s\n' "$read_list" | sed -n 2p)"
+  case "$keyed" in '' | *[!0-9]*) keyed=0 ;; esac
+  seats="$(printf '%s\n' "$read_list" | sed -n 3p)"
+  case "$seats" in '' | *[!0-9]*) seats=0 ;; esac
+  for tool in $tools; do
+    case "$tool" in claude | codex | antigravity) listed="${listed:+${listed} }${tool}" ;; esac
+  done
+fi
+# Without a list, Claude Code; a known list of keyed providers only wants
+# no login tool, so Claude Code is never installed for it.
+if [ "$list" = "known" ] && [ -z "$listed" ] && [ "$keyed" -gt 0 ]; then unlisted=""; else unlisted=claude; fi
+wants() { case " ${listed:-$unlisted} " in *" $1 "*) return 0 ;; esac; return 1; }
+codex_bin=""
+codex_out=""
+if [ -n "$listed" ] && wants codex; then
+  if codex_bin="$(program codex)"; then
+    (cd "$out_dir" && "$codex_bin" login status) > "${out_dir}/codex-login.txt" 2>&1 || { codex_bin=""; codex_out="logged out"; }
+  else
+    codex_bin=""
+    codex_out="missing"
+  fi
+fi
+agy_bin=""
+agy_out=""
+if [ -n "$listed" ] && wants antigravity; then
+  if ! antigravity_on; then
+    agy_out="off"
+  elif agy_bin="$(program agy)"; then
+    :
+  else
+    agy_bin=""
+    agy_out="missing"
+  fi
+fi
+
+# Review mode or scan mode. `note` is the one line that says, in scan mode,
+# why there is no review or how to turn it on. The review never runs on
+# pull_request_target: that event hands the repository's secrets to a
+# workflow run on code from forks.
+mode=scan
+review_status=off
+note=""
+if [ "$codex_out" = "logged out" ]; then codex_why="this runner's codex is not logged in"; else codex_why="this runner has no codex on its PATH"; fi
+if [ "$agy_out" = "off" ]; then agy_why="Antigravity is off in the Action unless the workflow sets OPENQODEX_ANTIGRAVITY=1"; else agy_why="this runner has no agy on its PATH"; fi
+if [ "$REVIEW" = "off" ]; then
+  note="The review is off: the workflow sets review: off."
+elif [ "$EVENT_NAME" = "pull_request_target" ]; then
+  note="The review never runs on pull_request_target, which hands the repository's secrets to code from forks, so this job runs the scanners only."
+elif [ "$EVENT_NAME" != "pull_request" ] && [ "$EVENT_NAME" != "push" ]; then
+  note="The review runs on pull_request and push events only, so this job runs the scanners only."
+elif [ "$list" = "known" ] && [ -z "$listed" ] && [ "$keyed" -gt 0 ] && [ "$REVIEW" != "required" ]; then
+  note="The config's reviewer list names keyed providers only, and this runner defines none, so this job runs the scanners only."
+elif { wants claude && [ -n "$key" ]; } || [ -n "$codex_bin" ] || [ -n "$agy_bin" ] || [ "$REVIEW" = "required" ]; then
+  mode=review
+elif wants claude; then
+  note="To run the full review in this job, set ANTHROPIC_API_KEY on this step from a repository secret; GitHub gives no secrets to a pull request from a fork."
+  if [ -n "$listed" ] && wants codex; then note="${note} The config's list also names Codex, and ${codex_why}."; fi
+  if [ -n "$listed" ] && wants antigravity; then note="${note} The config's list also names Antigravity, and ${agy_why}."; fi
+elif wants codex && wants antigravity; then
+  note="The config's reviewer list names Codex and Antigravity, ${codex_why} and ${agy_why}, so this job runs the scanners only."
+elif wants antigravity; then
+  note="The config's reviewer list names Antigravity only, and ${agy_why}, so this job runs the scanners only."
+else
+  note="The config's reviewer list names Codex only, and ${codex_why}, so this job runs the scanners only."
+fi
+
+if [ "$mode" = "review" ]; then
+  if [ "$seats" -gt 0 ]; then
+    echo "OpenQodex review: this job runs the full review of the change, with ${seats} reviewers side by side from the config.${no_base}"
+  elif [ -z "$listed" ] || [ "$listed" = "claude" ]; then
+    if [ -n "$key" ]; then who="on the repository's Anthropic API key"; else who="on this runner's Claude Code login"; fi
+    echo "OpenQodex review: this job runs the full review of the change, with Claude Code ${CLAUDE_CODE_VERSION} as the reviewer, ${who}.${no_base}"
+  else
+    echo "OpenQodex review: this job runs the full review of the change, with the config's reviewer list (${listed}), each entry tried in order.${no_base}"
+  fi
+else
+  echo "OpenQodex scanners only: this job runs the scanners on the change and is not a review. The full review runs on your machine with openqodex review.${no_base}"
+  echo "$note"
+fi
+
 set +e
 forward "$err" npx_openqodex doctor --install "${config_args[@]}"
 code=$?
@@ -489,19 +595,29 @@ if [ "$code" != "0" ]; then
   fi
 elif [ "$mode" = "scan" ]; then
   run_scan=1
-elif ! use_claude_code; then
+elif wants claude && ! use_claude_code && [ -z "$codex_bin" ] && [ -z "$agy_bin" ]; then
   review_status=unavailable
   review_reason="Claude Code ${CLAUDE_CODE_VERSION} could not be installed from npm"
   run_scan=1
 else
+  # Codex and Antigravity from the runner's PATH, when the list names them
+  # (Antigravity only when the workflow turned OPENQODEX_ANTIGRAVITY on).
+  # Claude Code that could not be installed is not on the programs' PATH, so
+  # the review passes its entry over with that reason.
+  if [ -n "$codex_bin" ]; then ln -s "$codex_bin" "${links}/codex"; fi
+  if [ -n "$agy_bin" ]; then ln -s "$agy_bin" "${links}/agy"; fi
   # The run's files go to a folder of this run's own, and review touches
   # nothing under .openqodex/ in the checkout, so a report or a link the pull
   # request committed there is never read and cannot stop the run. The
-  # reviewer's web tools are off for this run, whatever the runner's user
-  # config says.
+  # reviewer's web tools are off for this run, whatever the config says.
+  # Without a list, Claude Code reviews, as before lists existed; with one,
+  # or when doctor could not say, the review's own config decides, and no
+  # reviewer it does not name is started.
   report_dir="${out_dir}/review"
   review_err="${out_dir}/review-stderr.txt"
-  rargs=(review "${config_args[@]}" "${instructions_args[@]}" --reviewer claude --reviewer-web off --report-dir "$report_dir")
+  rargs=(review "${config_args[@]}" "${instructions_args[@]}" --reviewer-web off --report-dir "$report_dir")
+  # A list of keyed providers only is never replaced by Claude Code.
+  if [ "$list" = "known" ] && [ -z "$listed" ] && [ "$keyed" -eq 0 ]; then rargs+=(--reviewer claude); fi
   if [ -n "$base" ]; then rargs+=(--base "$base"); fi
   if [ -n "$BLOCK_ON_SEVERITY" ]; then rargs+=(--block-on-severity "$BLOCK_ON_SEVERITY"); fi
   if [ -n "$key" ]; then
@@ -591,7 +707,7 @@ fi
       echo "OpenQodex review: nothing to review. The change has no file left after the config's exclusions."
       ;;
     off)
-      if [ -n "$key" ] || [ "$REVIEW" = "required" ]; then echo "$note"; fi
+      if [ -n "$key" ] || [ "$REVIEW" = "required" ] || [ -n "$listed" ]; then echo "$note"; fi
       ;;
   esac
   if [ "$REVIEW" = "required" ] && [ "$review_status" != "complete" ] && [ "$review_status" != "skipped" ]; then

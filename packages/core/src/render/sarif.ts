@@ -2,7 +2,8 @@
 // one per scanner, so a code scanning view groups them by tool. Observations
 // have note level and a tier property, separate from counted results.
 import type { Candidate, Report, ReportFinding, Severity } from "../types.js";
-import { orderObservations, orderPossible } from "./common.js";
+import { shortenedMissing } from "../completion.js";
+import { orderObservations, orderPossible, otherPlaces } from "./common.js";
 
 type SarifResult = {
   ruleId: string;
@@ -52,7 +53,7 @@ function fromFinding(f: ReportFinding): SarifResult {
   // A scanner finding's title is its rule id; an agent finding's rule is its
   // citation, or its category when it cites nothing.
   const ruleId = f.origin === "scanner" ? f.title : (f.source ?? f.category);
-  const text = f.description ? `${f.title}: ${f.description}` : f.title;
+  const text = `${f.title}${f.description ? `: ${f.description}` : ""}${otherPlaces(f)}`;
   return result(ruleId, f.severity, text, f.file_path, f.line_number, f.line_end, {
     category: f.category,
     ...(f.confidence !== null ? { confidence: f.confidence } : {}),
@@ -97,7 +98,7 @@ function completionOf(report: Report): Record<string, unknown> {
         executionSuccessful: complete,
         toolExecutionNotifications: complete
           ? []
-          : [{ level: "error", message: { text: `The review is incomplete, so it is not a clean result: ${c.missing.join("; ") || "no completion record"}` } }],
+          : [{ level: "error", message: { text: `The review is incomplete, so it is not a clean result: ${shortenedMissing(c.missing).join("; ") || "no completion record"}` } }],
       },
     ],
     properties: { completion: c },

@@ -1,9 +1,8 @@
 import type { Report, ReportFinding } from "../types.js";
-import { SEVERITIES_DESC, candidateLocation, coverageLine, escapeMarkdown, location, lowConfidenceReason, orderPossible, sourceLabel, verdictLine } from "./common.js";
+import { SEVERITIES_DESC, candidateLocation, countLines, coverageLine, escapeMarkdown, location, lowConfidenceReason, openQuestion, orderPossible, ruleLabel, sourceLabel, verdictLine } from "./common.js";
 import { impactLine } from "./terminal.js";
-import { renderObservations } from "./review.js";
 
-const CLOSING = "Made by Qodex: review on every pull request at https://qodex.ai";
+const CLOSING = "Made by Qodex: review on every pull request at https://agents.qodex.ai/login/pr-review?utm_source=openqodex&utm_medium=local-report";
 
 // Every line-ending form Markdown or a browser may treat as a break.
 const LINE_BREAK = /\r\n|[\n\r\v\f\u0085\u2028\u2029]/g;
@@ -41,13 +40,17 @@ function quote(text: string): string {
     .join("\n");
 }
 
-function findingTable(findings: ReportFinding[]): string[] {
+function findingTable(findings: ReportFinding[], possible = false): string[] {
   const ordered = SEVERITIES_DESC.flatMap((s) => findings.filter((f) => f.severity === s));
   const rows = ["| Severity | Location | Finding | Source |", "|---|---|---|---|"];
   for (const f of ordered) {
     const text = f.description ? `**${cell(f.title)}**<br>${cell(f.description)}` : `**${cell(f.title)}**`;
-    const notes = f.notes.length > 0 ? `<br>_${cell(f.notes.join("; "))}_` : "";
-    rows.push(`| ${f.severity} | ${code(location(f))} | ${text}${notes} | ${code(sourceLabel(f))} |`);
+    const question = possible ? openQuestion(f) : null;
+    const open = question !== null ? `<br>Open question: ${cell(question)}` : "";
+    const others = f.notes.filter((note) => note !== question);
+    const notes = others.length > 0 ? `<br>_${cell(others.join("; "))}_` : "";
+    const rule = f.rule ? `<br>Rule: ${cell(ruleLabel(f.rule))}` : "";
+    rows.push(`| ${f.severity} | ${code(location(f))} | ${text}${open}${rule}${notes} | ${code(sourceLabel(f))} |`);
   }
   return rows;
 }
@@ -68,17 +71,15 @@ export function renderMarkdown(report: Report): string {
   if (report.notes?.length) out.push("", "## Review notes", "", ...report.notes.map((note) => `- ${cell(note)}`));
 
   out.push("", "## Findings", "");
-  if (report.findings.length === 0) out.push("No findings on the changed lines.");
+  if (report.findings.length === 0) out.push(report.not_reviewed.length > 0 ? "No confirmed findings on the changed lines." : "No findings on the changed lines.");
   else out.push(...findingTable(report.findings));
-
-  const observations = renderObservations(report);
-  if (observations) out.push("", observations.trimEnd());
 
   const possible = orderPossible(report);
   if (possible.length > 0) {
     // wording: session
-    out.push("", "## Possible issues (not counted)", "", ...findingTable(possible));
+    out.push("", "## Possible issues (not counted)", "", ...findingTable(possible, true));
   }
+  for (const line of countLines(report)) out.push("", line);
 
   if (report.outside_change.length > 0) {
     out.push("", "## Outside the changed lines", "", "Shown for information; these never count toward the verdict.", "");
@@ -110,8 +111,8 @@ export function renderMarkdown(report: Report): string {
       out.push(`| ${code(l.file_path)} | ${cell(l.title + lowConfidenceReason(l))} | ${l.confidence} | ${l.floor} |`);
     }
   }
-  if (report.not_reviewed_paths.length > 0) {
-    out.push("", "## Not reviewed, change too large", "");
+  if (report.base.ref === "all" && report.not_reviewed_paths.length > 0) {
+    out.push("", `## Not reviewed: ${report.not_reviewed_paths.length} ${report.not_reviewed_paths.length === 1 ? "file" : "files"}, over 5 MB, links or unreadable`, "");
     for (const p of report.not_reviewed_paths) out.push(`- ${code(p)}`);
   }
 

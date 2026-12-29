@@ -141,11 +141,20 @@ export async function writePacket(args: {
   const removedEdges = new Map<string, GraphEdge[]>();
   for (const [path, nodes] of graph.removed) for (const node of nodes) if (wanted.has(node.id)) removedEdges.set(node.id, callersOfRemoved(graph, node, path));
   const floorOf = new Map(impact.unknown.seeds.map((s) => [s.seed, s]));
+  const generalList = impact.unknown.general ?? [];
   for (const seed of seeds) {
     const f = floorOf.get(seed);
     const base = `callers/${symbolKey(seed)}`;
-    const about = `every caller of ${code(nameOf(seed) ?? seed)}`;
-    const head = { symbol: seed, name: nameOf(seed), floor: f?.floor ?? true, reasons: f?.reasons ?? [] };
+    const about = `each caller of ${code(nameOf(seed) ?? seed)} the graph found`;
+    const general = (f?.general ?? []).map((i) => generalList[i]).filter((x): x is string => typeof x === "string");
+    const head = {
+      symbol: seed,
+      name: nameOf(seed),
+      floor: f?.floor ?? true,
+      reasons: f?.reasons ?? [],
+      ...(general.length > 0 ? { general } : {}),
+      ...(f?.unread ? { unreadFiles: f.unread } : {}),
+    };
     const held = removedEdges.get(seed) ?? (graph.nodes.has(seed) ? (graph.in.get(seed) ?? []) : null);
     if (held !== null) {
       const items = toItems(held.filter((e) => e.from !== seed), "from");
@@ -187,7 +196,7 @@ export async function writePacket(args: {
     const incoming = (graph.in.get(caller) ?? []).filter((e) => e.from !== caller);
     if (incoming.length === 0) continue;
     const items = toItems(incoming, "from");
-    pages(`second-hop/${symbolKey(caller)}`, `every caller of ${code(nameOf(caller) ?? caller)}, a caller of the change`, { symbol: caller, name: nameOf(caller), counts: tiers(items) }, items);
+    pages(`second-hop/${symbolKey(caller)}`, `each caller of ${code(nameOf(caller) ?? caller)} the graph found, a caller of the change`, { symbol: caller, name: nameOf(caller), counts: tiers(items) }, items);
   }
   for (const seed of impact.touched) {
     const out = graph.out.get(seed) ?? [];

@@ -1,7 +1,8 @@
 // Ways observations could fail, written before the implementation:
 // 1. They enter the displayed verdict or severity count.
 // 2. Absent or empty observations change existing output bytes.
-// 3. Prose, attribution or suggested changes disappear from an output.
+// 3. Prose, attribution or suggested changes disappear from report.html or the
+//    findings command.
 // 4. Severity, confidence or continued numbering differs between outputs.
 // 5. The omitted count disappears, including when no observations remain.
 // 6. HTML puts observations in the diff or interprets their text as markup.
@@ -9,9 +10,10 @@
 // 8. JSON or the findings command drops observations.
 // 9. The findings command includes observations in all.
 // 10. A single omitted observation uses plural wording.
-// 11. The legacy terminal uses a different capitalisation for an observation.
+// 11. The legacy terminal uses a different capitalisation for a possible issue.
 // 12. A suggested change label has an empty field with trailing whitespace.
-// 13. Legacy markdown continues numbering without explaining the receipt.
+// 13. A text output prints an observation itself, or counts it before the
+//     findings.
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -84,53 +86,31 @@ describe("observations in reports", () => {
   });
 
   it("keeps the existing markdown bytes without observations", () => {
-    expect(sha(renderMarkdown(sample))).toBe("7541d742ffdd8231b406e45fccb77ad2d562748b16f2c9de7d6e1da220d4aae9");
-  });
-  it("keeps the existing html bytes without observations", () => {
-    expect(sha(outputs.html!(sample))).toBe("232e450d4ae2ae3807c525eca68b7b5470e3f7a63a8eb3bd6be0682f22961246");
+    expect(sha(renderMarkdown(sample))).toBe("bc7c619955fbfac6f851962c1c0a7733baf29b93c3dbc56bba1338273c0aaaeb");
   });
   it("keeps the existing sarif bytes without observations", () => {
     expect(sha(renderSarif(sample))).toBe("799e8690949407f48546da588ccd4975ea73ef9d1e5c6e67f380584778147bd9");
   });
-  it("keeps the existing receipt bytes without observations", () => {
-    expect(sha(renderReceipt(sample, paths))).toBe("b88433c2e378e4146291d79b5d9d93e99e31cd97604c3fad9370a347c0f99f42");
+
+  it.each(["markdown", "reviewMarkdown"])("counts observations in %s after the findings and before coverage, and prints none of them", (name) => {
+    const out = outputs[name]!({ ...report(), observations: [observation()] });
+    const at = out.indexOf("\nNotes: 1 style note (details in report.json)\n");
+    expect(at).toBeGreaterThan(out.indexOf("## Findings"));
+    expect(at).toBeLessThan(out.indexOf(name === "markdown" ? "## Scanners" : "## What was reviewed"));
+    for (const text of ["Name the search input", "app/search.py:14-15", "The variable is named q.", "Readers must infer its meaning.", "Use searchInput.", "Suggested change", "const searchInput = query;", "naming", "local, contracts"]) expect(out).not.toContain(text);
   });
 
-  it.each(["markdown", "reviewMarkdown"])("keeps all observation fields in %s after findings and before coverage", (name) => {
-    const r = { ...report(), observations: [observation()] };
-    const out = outputs[name]!(r);
-    const section = out.slice(out.indexOf("## Observations"));
-    expect(section).toContain("These do not count toward the verdict.");
-    for (const text of ["Major maintainability: Name the search input", "app/search.py:14-15", "The variable is named q.", "Readers must infer its meaning.", "Use searchInput.", "Suggested change", "const searchInput = query;", "return searchInput;", "naming", "local, contracts"]) expect(section).toContain(text);
-    expect(out.indexOf("## Observations")).toBeGreaterThan(out.indexOf("## Findings"));
-    expect(out.indexOf("## Observations")).toBeLessThan(out.indexOf("Scanners"));
-  });
-
-  it.each(["markdown", "reviewMarkdown", "receipt"])("orders %s observations by severity before confidence", (name) => {
+  it.each<[string, (r: Report) => string]>([["html", outputs.html!], ["the findings command", (r) => renderFindingDetails(r, [1, 2, 3])]])("orders %s observations by severity before confidence", (_name, render) => {
     const r = { ...report(), observations: [observation({ title: "Lower severity", severity: "minor", confidence: 1 }), observation({ title: "Lower confidence", confidence: 0.7 }), observation({ title: "Higher confidence", confidence: 0.9 })] };
-    const out = outputs[name]!(r);
+    const out = render(r);
+    expect(out.indexOf("Higher confidence")).toBeGreaterThan(-1);
     expect(out.indexOf("Higher confidence")).toBeLessThan(out.indexOf("Lower confidence"));
     expect(out.indexOf("Lower confidence")).toBeLessThan(out.indexOf("Lower severity"));
   });
 
-  it("numbers receipt observations after the last finding", () => {
-    const r = { ...report(), findings: [observation({ title: "A finding" }), observation({ title: "Another finding" })], observations: [observation()] };
-    const out = renderReceipt(r, paths).split("\n");
-    expect(out).toContain("Observations (do not count toward the verdict):");
-    expect(out).toContain("3. Major maintainability: Name the search input (app/search.py:14-15)");
-    expect(out.filter((line) => /^\d+\. /.test(line))).toHaveLength(3);
-  });
-
-  it("keeps observation severity and category visible in the legacy terminal output", () => {
-    const out = renderTerminal({ ...report(), observations: [observation()] }, { color: false });
+  it("keeps the severity and category of a possible issue visible in the legacy terminal output", () => {
+    const out = renderTerminal({ ...report(), possible: [observation()] }, { color: false });
     expect(out).toContain("Major maintainability: Name the search input");
-  });
-
-  it("explains continued observation numbers below the legacy markdown heading", () => {
-    const r = { ...report(), findings: [observation({ title: "A finding" }), observation({ title: "Another finding" })], observations: [observation()] };
-    const out = renderMarkdown(r);
-    expect(out).toContain("## Observations\n\nThe numbers continue the receipt's numbering.");
-    expect(out).toContain("### 3. Major maintainability: Name the search input");
   });
 
   it("labels observation details selected by the continued receipt number", () => {
@@ -145,29 +125,29 @@ describe("observations in reports", () => {
 
   it("keeps observations before coverage in a completed review", () => {
     const r: Report = { ...report(), observations: [observation()], completion: {
-      version: 1, contract: "openqodex-review-2", status: "complete", missing: [], reviewer: null,
+      version: 1, contract: "openqodex-review-2", status: "complete", missing: [], refused: [], reviewer: null,
       snapshot: { change_id: "x", tree: null, before: "a", after: "a" }, candidates: { total: 0, disposed: 0 },
       coverage: { hunks: 0, covered: 0, unread: [], files_read: [], files_not_read: [] }, outside_reads: [], trace_complete: true,
     } };
     const out = renderReview(r, { format: "markdown" });
-    expect(out.indexOf("## Observations")).toBeGreaterThan(out.indexOf("## Findings"));
-    expect(out.indexOf("## Observations")).toBeLessThan(out.indexOf("## Coverage"));
+    expect(out.indexOf("Notes: 1 style note")).toBeGreaterThan(out.indexOf("## Findings"));
+    expect(out.indexOf("Notes: 1 style note")).toBeLessThan(out.indexOf("## What was reviewed"));
     expect(out.split("\n")[0]).toContain("No findings");
   });
 
-  it.each(["markdown", "reviewMarkdown"])("keeps embedded fences inside the suggested change in %s", (name) => {
-    const out = outputs[name]!({ ...report(), observations: [observation({ suggested_change: "```\n# Not a heading\n```" })] });
+  it("keeps embedded fences inside the suggested change of a finding", () => {
+    const out = outputs.reviewMarkdown!({ ...report(), findings: [observation({ suggested_change: "```\n# Not a heading\n```" })] });
     expect(out).toContain("\n````\n```\n# Not a heading\n```\n````\n");
   });
 
-  it.each(["markdown", "reviewMarkdown"])("preserves blank lines inside a suggested change in %s", (name) => {
+  it("preserves blank lines inside the suggested change of a finding", () => {
     const code = 'const text = `first\n\n\nlast`;';
-    const out = outputs[name]!({ ...report(), observations: [observation({ suggested_change: code })] });
+    const out = outputs.reviewMarkdown!({ ...report(), findings: [observation({ suggested_change: code })] });
     expect(out).toContain(`\n\`\`\`\n${code}\n\`\`\`\n`);
   });
 
-  it.each(["markdown", "reviewMarkdown", "reviewTerminal"])("prints the suggested change label without an empty field in %s", (name) => {
-    const out = outputs[name]!({ ...report(), observations: [observation()] });
+  it.each(["reviewMarkdown", "reviewTerminal"])("prints the suggested change label without an empty field in %s", (name) => {
+    const out = outputs[name]!({ ...report(), findings: [observation()] });
     const label = out.split("\n").find((line) => line.includes("Suggested change:"));
     expect(label).toBe(name === "reviewTerminal" ? "   Suggested change:" : "- **Suggested change:**");
   });
@@ -197,15 +177,15 @@ describe("observations in reports", () => {
     for (const item of results.slice(1)) expect(item.properties["openqodex.tier"]).toBe("observation");
   });
 
-  it("lists html observations once outside the per-file diff", () => {
+  it("lists html observations once under Not counted", () => {
     const change = makeChange();
     change.diffs = [{ path: "app/search.py", text: change.diff }];
     const r = { ...report(), findings: [observation({ title: "A finding" })], observations: [observation(), observation({ file_path: "observation-only.ts", title: "Only an observation" })] };
     const out = renderHtml({ report: r, display: buildDisplay({ change, secrets: [] }) });
-    const section = /<section[^>]*id="observations"[^>]*>[\s\S]*?<\/section>/.exec(out)?.[0] ?? "";
-    expect(section).toContain('<h2 class="muted">Observations</h2>');
-    expect(section).toContain("These do not count toward the verdict.");
-    expect(section).toContain('class="finding-card sev-major"');
+    const start = out.indexOf('<details class="group" id="observations">');
+    const end = out.indexOf("Possible issues", start);
+    const section = start !== -1 && end !== -1 ? out.slice(start, end) : "";
+    expect(section).toContain("Observations");
     expect(section).toContain("Name the search input");
     expect(section).toContain("Found by: local, contracts");
     expect(section).toContain("Suggested change");
@@ -219,19 +199,32 @@ describe("observations in reports", () => {
     const out = outputs.html!({ ...report(), observations: [hostile] });
     expect(out).toContain("&lt;script&gt;oops&lt;/script&gt;");
     expect(out).toContain("&lt;img src=x&gt;");
-    expect(out).not.toContain("<script>");
+    expect(out).not.toContain("<script>oops");
     expect(out).not.toContain("<img src=x>");
+  });
+
+  it("keeps all of five observations in report.json and html, and counts them in both markdown outputs", () => {
+    const names = ["Obs 1", "Obs 2", "Obs 3", "Obs 4", "Obs 5"];
+    const five = { ...report(), observations: names.map((title, i) => observation({ title, line_number: i + 1, line_end: i + 1 })) };
+    expect((JSON.parse(renderJson(five)) as Report).observations!.map((o) => o.title)).toEqual(names);
+    const html = renderHtml({ report: five, display: null });
+    expect(html).toContain('<details class="group" id="observations">');
+    for (const name of names) expect(html).toContain(name);
+    for (const out of [renderReview(five, { format: "markdown" }), renderMarkdown(five)]) {
+      expect(out).toContain("Notes: 5 style notes (details in report.json)");
+      expect(out).not.toContain("Obs ");
+    }
   });
 });
 
-function findingsCommand(number: string) {
+function findingsCommand(number: string, over: Partial<Report> = {}) {
   const root = realpathSync(tempDir("oq-observations-"));
   const home = tempDir("oq-observations-home-");
   const git = spawnSync("git", ["init", "-q", "-b", "main"], { cwd: root, encoding: "utf8" });
   expect(git.status, git.stderr).toBe(0);
   const dir = join(root, ".openqodex", "reviews", "observations");
   mkdirSync(dir, { recursive: true });
-  const r = { ...report(), findings: [observation({ title: "A finding" }), observation({ title: "Another finding" })], observations: [observation()] };
+  const r = { ...report(), findings: [observation({ title: "A finding" }), observation({ title: "Another finding" })], observations: [observation()], ...over };
   const text = renderJson(r);
   writeFileSync(join(dir, "report.json"), text, { mode: 0o600 });
   writeHomeLastReview(home, root, { dir, shown: dir, changeId: r.change_id, reportSha256: sha(text) });
@@ -262,4 +255,14 @@ it("keeps observations apart from findings in a selection error", () => {
   const result = findingsCommand("4");
   expect(result.status).toBe(2);
   expect(result.stderr).toContain("2 findings and 1 observation, numbered 1 to 3");
+});
+
+it("prints an older issue by its number, and counts it in a selection error", () => {
+  const older = { pre_existing: [observation({ title: "An older issue" })] };
+  const result = findingsCommand("4", older);
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).toContain("Pre-existing issues (1), not counted\n4. Major maintainability: An older issue\n");
+  const past = findingsCommand("5", older);
+  expect(past.status).toBe(2);
+  expect(past.stderr).toContain("5 is not an item of the last review. Its 4 items are numbered 1 to 4.");
 });

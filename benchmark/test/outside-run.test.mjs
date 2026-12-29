@@ -45,6 +45,8 @@
 //    reviews finished.
 // 14. Retries let a smoke run invoke the reviewer more than five times per
 //    configuration.
+// 15. A run capped by --max-reviews halts on the forecast cost of reviews the
+//    cap never lets start (issue 214).
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -53,7 +55,7 @@ import { gzipSync } from "node:zlib";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { benchRoot, casesRoot, git, gitEnv, listCases, repoRoot } from "../lib/cases.mjs";
 import { readLedger } from "../lib/budget.mjs";
-import { haltRules, rateLimitRetry, reasonClass, smokeCap } from "../lib/halts.mjs";
+import { haltRules, retryOnce, reasonClass, smokeCap } from "../lib/halts.mjs";
 import { materialiseOnly } from "../lib/materialise-only.mjs";
 import { preparePackage, tarballOf } from "../lib/package.mjs";
 import { readSuite } from "../lib/suites.mjs";
@@ -205,13 +207,13 @@ describe("a provider refusal, a served-model change, a share of incomplete revie
     expect(haltRules({ maxUsd: 10, toRun: 20 }).after(perMinute, own())).toBeNull();
     expect(reasonClass(perMinute.failure)).toBe("provider-rate-limit");
     // One retry per review, after the wait the provider names, or a fixed one, never past a minute.
-    expect(rateLimitRetry(perMinute, 0)).toEqual({ waitMs: 2000 });
-    expect(rateLimitRetry(limited, 0)).toEqual({ waitMs: 10_000 });
-    expect(rateLimitRetry(incomplete("the model call failed: HTTP 429: Please retry after 900 seconds"), 0)).toEqual({ waitMs: 60_000 });
-    expect(rateLimitRetry(perMinute, 1)).toBeNull();
-    expect(rateLimitRetry(incomplete("the model call failed: HTTP 429 (insufficient_quota): You exceeded your current quota"), 0)).toBeNull();
-    expect(rateLimitRetry(incomplete("budget refused before correction call 3"), 0)).toBeNull();
-    expect(rateLimitRetry(complete(), 0)).toBeNull();
+    expect(retryOnce(perMinute, 0)).toEqual({ waitMs: 2000 });
+    expect(retryOnce(limited, 0)).toEqual({ waitMs: 10_000 });
+    expect(retryOnce(incomplete("the model call failed: HTTP 429: Please retry after 900 seconds"), 0)).toEqual({ waitMs: 60_000 });
+    expect(retryOnce(perMinute, 1)).toBeNull();
+    expect(retryOnce(incomplete("the model call failed: HTTP 429 (insufficient_quota): You exceeded your current quota"), 0)).toBeNull();
+    expect(retryOnce(incomplete("budget refused before correction call 3"), 0)).toBeNull();
+    expect(retryOnce(complete(), 0)).toBeNull();
     // A rate limit that outlasts its retry, twice in a row, halts.
     const rules = haltRules({ maxUsd: 10, toRun: 20 });
     expect(rules.after(limited, own())).toBeNull();
@@ -274,6 +276,25 @@ describe("a provider refusal, a served-model change, a share of incomplete revie
     expect(past).toMatchObject({ rule: "forecast-past-cap" });
     // Reservations of reviews in flight are named apart, never counted as spend.
     expect(past.why).toMatch(/\$0\.7 .*in flight/);
+  });
+
+  it("forecasts only the reviews --max-reviews lets the run start, not the whole plan", () => {
+    // 105 planned, 35 allowed: 13 more after 22 finished, so $2.64 + 13 x $0.12 fits --max-usd 11.
+    const capped = haltRules({ maxUsd: 11, toRun: 105, maxReviews: 35 });
+    for (let i = 0; i < 22; i++) expect(capped.after(complete(), own(0.12))).toBeNull();
+    // Reviews an earlier invocation started count against the ceiling too.
+    const resumed = haltRules({ maxUsd: 9, spentBefore: 3, toRun: 105, maxReviews: 60, launchedBefore: 25 });
+    for (let i = 0; i < 22; i++) expect(resumed.after(complete(), own(0.12))).toBeNull();
+    // A tight ceiling still halts when what it allows passes --max-usd.
+    const tight = haltRules({ maxUsd: 4, toRun: 105, maxReviews: 35 });
+    for (let i = 0; i < 9; i++) expect(tight.after(complete(), own(0.12))).toBeNull();
+    const past = tight.after(complete(), own(0.12));
+    expect(past).toMatchObject({ rule: "forecast-past-cap" });
+    expect(past.why).toMatch(/25 more at/);
+    // Without --max-reviews the whole plan is forecast, as before.
+    const open = haltRules({ maxUsd: 11, toRun: 105 });
+    for (let i = 0; i < 9; i++) expect(open.after(complete(), own(0.12))).toBeNull();
+    expect(open.after(complete(), own(0.12))).toMatchObject({ rule: "forecast-past-cap" });
   });
 
   it("takes the mean cost over the finished reviews' own spend, never over the spend of reviews still running", () => {
@@ -436,6 +457,41 @@ describe("an unpacked package edited after it was unpacked runs under the tarbal
     writeFileSync(join(again.dir, "dist", "extra.js"), "planted");
     expect((await preparePackage(`file:${tarball}`, { cache })).extracted).toBe("again");
     expect(existsSync(join(again.dir, "dist", "extra.js"))).toBe(false);
+  });
+
+  it("a cached unpacked file changed together with its record.json is unpacked again, never reused", async () => {
+    const cache = tempDir("oq-outside-cache-");
+    const first = await preparePackage(`file:${tarball}`, { cache });
+    const original = readFileSync(first.lib);
+    appendFileSync(first.lib, "\n// tuned build\n");
+    const recordPath = join(first.dir, "..", "record.json");
+    const edited = readJson(recordPath);
+    edited.files["package/dist/lib.js"] = sha256(first.lib);
+    writeFileSync(recordPath, JSON.stringify(edited, null, 2));
+    const again = await preparePackage(`file:${tarball}`, { cache });
+    expect(again.extracted, "an edited file vouched for by an edited record was reused").toBe("again");
+    expect(readFileSync(again.lib).equals(original)).toBe(true);
+  });
+
+  it("a record.json edited alone (its file list or its version) is unpacked again, so the run never reports it", async () => {
+    const cache = tempDir("oq-outside-cache-");
+    const first = await preparePackage(`file:${tarball}`, { cache });
+    const recordPath = join(first.dir, "..", "record.json");
+    const edits = [
+      ["a file dropped from its list", (r) => delete r.files["package/dist/lib.js"]],
+      ["no file list", (r) => delete r.files],
+      ["another version", (r) => (r.version = "9.9.9")],
+      // The run reads the release gate from the record's spec.
+      ["a spec of its own", (r) => (r.spec = "file:other.tgz")],
+    ];
+    for (const [why, edit] of edits) {
+      const edited = readJson(recordPath);
+      edit(edited);
+      writeFileSync(recordPath, JSON.stringify(edited, null, 2));
+      const again = await preparePackage(`file:${tarball}`, { cache });
+      expect(again.extracted, `a record with ${why} was reused`).toBe("again");
+      expect(again.record, `a record with ${why} was reported`).toMatchObject({ spec: first.record.spec, version: first.record.version, files: first.record.files });
+    }
   });
 });
 

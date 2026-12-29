@@ -18,6 +18,9 @@
 //     into the home is counted as stale, though init refuses to write it.
 //  9. With stale Cursor rules recorded in several repositories, the line says
 //     one init refreshes them, which no single init can.
+// 10. After an update, the global note an older init wrote (the one that
+//     asks for a review in every repository) is not counted, so the agent
+//     keeps it until someone happens to run init.
 //  6. A notice of a change not yet released names a version chosen by hand,
 //     so when changesets gives the release another number it prints after
 //     the wrong update, or never.
@@ -95,6 +98,25 @@ describe("after an update", () => {
   });
 });
 
+describe("the global note after an update", () => {
+  it("leaves an existing global note untouched on upgrade and removes it on uninstall (failure 10)", () => {
+    const s = installed(["claude-code"]);
+    const file = join(s.home, ".claude/CLAUDE.md");
+    const old = readFileSync(join(import.meta.dirname, "..", "templates", "previous", "global-0.9.0.md"), "utf8");
+    const original = `My own rule.\n\n${old}`;
+    writeFileSync(file, original);
+    const record = JSON.parse(readFileSync(join(s.oqHome, "install.json"), "utf8")) as { sections: { path: string; text: string; createdFile: boolean }[] };
+    record.sections.push({ path: file, text: old.trimEnd(), createdFile: false });
+    writeFileSync(join(s.oqHome, "install.json"), JSON.stringify(record, null, 2));
+    switchedFrom(s, "0.5.0");
+    expect(launch(s, ["guide", "config"]).stderr).not.toContain("1 file OpenQodex wrote is from an older version");
+    expect(cli(s, ["init", "--yes", "--hook", "none", "--no-repo", "--agent", "claude-code"]).status).toBe(0);
+    expect(readFileSync(file, "utf8")).toBe(original);
+    expect(cli(s, ["init", "--uninstall", "--yes", "--agent", "claude-code"]).status).toBe(0);
+    expect(readFileSync(file, "utf8")).toBe("My own rule.\n");
+  });
+});
+
 describe("doctor after an update", () => {
   it("lists the notices of the last update and the files init would refresh (failure 4)", () => {
     const s = installed(["claude-code"]);
@@ -130,9 +152,14 @@ describe("the notice of a change not yet released", () => {
 
   it("gets the package version from the release step, and then prints after the update to that version (failure 7)", async () => {
     const original = readFileSync(source, "utf8");
+    // The step also stamps the first release that reads review.reviewers:
+    // put back too, or a test run leaves the floor at this version.
+    const floor = join(root, "packages/core/src/reviewers.ts");
+    const floorOriginal = readFileSync(floor, "utf8");
     const was = NOTICES.filter((n) => n.version === "next").map((n) => n.text);
     try {
       execFileSync(process.execPath, [join(root, "scripts/sync-version.mjs")], { cwd: root, stdio: "pipe" });
+      if (floorOriginal.includes("// release: next")) expect(readFileSync(floor, "utf8")).toContain(`export const REVIEWERS_SINCE = "${version}";\n`);
       const stamped = readFileSync(source, "utf8");
       expect(stamped).not.toMatch(/version: "next"/);
       // The module as the release builds it, from a fresh path so no cache answers.
@@ -143,6 +170,7 @@ describe("the notice of a change not yet released", () => {
       expect(between("0.0.1", version).map((n) => n.text)).toEqual(expect.arrayContaining(was));
     } finally {
       writeFileSync(source, original);
+      writeFileSync(floor, floorOriginal);
     }
   });
 });

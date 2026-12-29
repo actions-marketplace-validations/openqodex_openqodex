@@ -42,15 +42,16 @@ export const MAX_MATCH_WORK = 4_000_000; // matcher-by-route steps
 export const MAX_ROLES = 20_000; // roles given
 export const MAX_UNKNOWNS = 5000;
 
-type Spend = "facts" | "paths" | "registrations" | "middlewareEdges" | "matchWork" | "roles";
-const LIMIT: Record<Spend, number> = { facts: MAX_FACTS_READ, paths: MAX_PATHS, registrations: MAX_REGISTRATIONS, middlewareEdges: MAX_MIDDLEWARE_EDGES, matchWork: MAX_MATCH_WORK, roles: MAX_ROLES };
+type Spend = "facts" | "paths" | "registrations" | "middlewareEdges" | "matchWork" | "roles" | "unknowns";
+const LIMIT: Record<Spend, number> = { facts: MAX_FACTS_READ, paths: MAX_PATHS, registrations: MAX_REGISTRATIONS, middlewareEdges: MAX_MIDDLEWARE_EDGES, matchWork: MAX_MATCH_WORK, roles: MAX_ROLES, unknowns: MAX_UNKNOWNS };
 
 const HTTP_METHODS = new Set(["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"]);
 const EXTS = new Set(["js", "jsx", "ts", "tsx"]);
 // The app router's file conventions that are no route of their own, with the detail of their role.
 const APP_ROLES: Record<string, string> = { layout: "layout", template: "template", loading: "loading", error: "error", "global-error": "global-error", "not-found": "not-found", default: "default" };
 
-type Router = { id: string; kind: "app" | "pages"; dir: string; project: string };
+// `order`: where the router stands in the list of every router, the first found first.
+type Router = { id: string; kind: "app" | "pages"; dir: string; project: string; order: number };
 
 type Fact<K extends NextFact["kind"]> = Extract<NextFact, { kind: K }>;
 
@@ -82,8 +83,8 @@ function run(index: PluginIndex<NextFact>): Analysis {
   const apps: Detection[] = [];
 
   // ---------- the build's budgets ----------
-  const spent: Record<Spend, number> = { facts: 0, paths: 0, registrations: 0, middlewareEdges: 0, matchWork: 0, roles: 0 };
-  const refused: Record<Spend, number> = { facts: 0, paths: 0, registrations: 0, middlewareEdges: 0, matchWork: 0, roles: 0 };
+  const spent: Record<Spend, number> = { facts: 0, paths: 0, registrations: 0, middlewareEdges: 0, matchWork: 0, roles: 0, unknowns: 0 };
+  const refused: Record<Spend, number> = { facts: 0, paths: 0, registrations: 0, middlewareEdges: 0, matchWork: 0, roles: 0, unknowns: 0 };
   const take = (k: Spend, n = 1): boolean => {
     if (spent[k] + n > LIMIT[k]) {
       refused[k] += n;
@@ -92,10 +93,8 @@ function run(index: PluginIndex<NextFact>): Analysis {
     spent[k] += n;
     return true;
   };
-  let unknownsLeftOut = 0;
   const addUnknown = (u: FrameworkUnknown) => {
-    if (unknowns.length >= MAX_UNKNOWNS) unknownsLeftOut++;
-    else unknowns.push(u);
+    if (take("unknowns")) unknowns.push(u);
   };
 
   // Each file's facts, read once against the budget.
@@ -125,14 +124,24 @@ function run(index: PluginIndex<NextFact>): Analysis {
   };
   const join = (a: string, b: string) => (a === "" ? b : `${a}/${b}`);
   const routers: Router[] = [];
+  // The routers by folder (the first of a folder), by project, and the
+  // projects that own each router id: two projects can own one folder (a
+  // root falling back to src/app, and src/package.json owning src/app).
+  const routerByDir = new Map<string, Router>();
+  const routersByProject = new Map<string, Router[]>();
+  const ownersOf = new Map<string, Set<string>>();
   for (const p of index.model().node) {
     if (!p.pkg.deps.has("next") || !index.declares(p.dir, "npm", "next")) continue;
     for (const kind of ["app", "pages"] as const) {
       const dir = hasDir(join(p.dir, kind)) ? join(p.dir, kind) : hasDir(join(p.dir, `src/${kind}`)) ? join(p.dir, `src/${kind}`) : null;
       if (dir === null) continue;
-      routers.push({ id: appId(PLUGIN, `${dir}/`, 1), kind, dir, project: p.dir });
+      const router: Router = { id: appId(PLUGIN, `${dir}/`, 1), kind, dir, project: p.dir, order: routers.length };
+      routers.push(router);
+      if (!routerByDir.has(dir)) routerByDir.set(dir, router);
+      (routersByProject.get(p.dir) ?? routersByProject.set(p.dir, []).get(p.dir))?.push(router);
+      (ownersOf.get(router.id) ?? ownersOf.set(router.id, new Set()).get(router.id))?.add(p.dir);
       apps.push({
-        id: appId(PLUGIN, `${dir}/`, 1),
+        id: router.id,
         name: `${kind === "app" ? "app router" : "pages router"} (${dir})`,
         project: p.dir,
         root: dir,
@@ -195,13 +204,18 @@ function run(index: PluginIndex<NextFact>): Analysis {
     roles.push({ target, role, detail, app, evidence });
   };
   const at = (file: string, n: GraphNode | null): Site => ({ file, line: n?.startLine ?? 1, column: 1 });
+  // Each project's registrations, in the order they were made: those of
+  // every router id the project owns, for its middleware.
+  const registrationsByProject = new Map<string, Registration[]>();
 
   // A server action has no URL of its own (Next.js serves it on the page that
   // posts it): its pattern is null.
   const register = (router: Router, file: string, methods: string[], pattern: string | null, b: Bound, site: Site, detail: string) => {
     if (!take("registrations")) return;
     const id = entityId(PLUGIN, router.id, "registration", `${file}:${site.line}:${methods.join(",")}`);
-    registrations.push({ kind: "registration", id, plugin: PLUGIN, app: router.id, methods, pattern, written: pattern, name: null, site, mountedVia: [], mounted: true, handler: { written: b.target?.name ?? "default export", status: b.status, targets: b.target ? [b.target.id] : [] } });
+    const reg: Registration = { kind: "registration", id, plugin: PLUGIN, app: router.id, methods, pattern, written: pattern, name: null, site, mountedVia: [], mounted: true, handler: { written: b.target?.name ?? "default export", status: b.status, targets: b.target ? [b.target.id] : [] } };
+    registrations.push(reg);
+    for (const project of ownersOf.get(router.id) ?? []) (registrationsByProject.get(project) ?? registrationsByProject.set(project, []).get(project))?.push(reg);
     if (b.target) {
       const ev: FrameworkEvidence = { kind: "route-path", tier: "certain", site, via: null, premises: [], rule: rule(`nextjs-${router.kind}-${detail}`), note: null };
       edges.push({ from: id, to: b.target.id, kind: "handles", plugin: PLUGIN, app: router.id, evidence: ev });
@@ -210,14 +224,31 @@ function run(index: PluginIndex<NextFact>): Analysis {
   };
 
   // ---------- routes from the file tree ----------
+  // The router whose folder holds `path`, the first in `routers` when two
+  // do. Every router folder ends in an app or a pages segment, so only the
+  // folders of the path that end in one are looked up.
+  const routerFor = (path: string): Router | null => {
+    let best: Router | null = null;
+    let start = 0;
+    for (let i = path.indexOf("/"); i >= 0; i = path.indexOf("/", i + 1)) {
+      const length = i - start;
+      if ((length === 3 && path.startsWith("app", start)) || (length === 5 && path.startsWith("pages", start))) {
+        const r = routerByDir.get(path.slice(0, i));
+        if (r && (best === null || r.order < best.order)) best = r;
+      }
+      start = i + 1;
+    }
+    return best;
+  };
   let segmentsCut = 0;
   for (const path of paths) {
     if (routers.length === 0) break;
     if (!take("paths")) break;
-    const router = routers.find((r) => path.startsWith(`${r.dir}/`));
+    const router = routerFor(path);
     if (!router) continue;
     const parts = path.slice(router.dir.length + 1).split("/");
-    if (parts.length > MAX_PATTERN_SEGMENTS) {
+    // The folders are the route's segments; the last part is the file.
+    if (parts.length - 1 > MAX_PATTERN_SEGMENTS) {
       segmentsCut++;
       continue;
     }
@@ -292,8 +323,8 @@ function run(index: PluginIndex<NextFact>): Analysis {
 
   // ---------- server actions and client components ----------
   const appRouterOf = (file: string): Router | null => {
-    const project = index.projectOf(file);
-    return routers.find((r) => r.project === project && r.kind === "app") ?? routers.find((r) => r.project === project) ?? null;
+    const own = routersByProject.get(index.projectOf(file)) ?? [];
+    return own.find((r) => r.kind === "app") ?? own[0] ?? null;
   };
   for (const file of index.factFiles()) {
     const router = appRouterOf(file);
@@ -322,7 +353,7 @@ function run(index: PluginIndex<NextFact>): Analysis {
   }
 
   // ---------- middleware ----------
-  for (const project of new Set(routers.map((r) => r.project))) {
+  for (const project of routersByProject.keys()) {
     // One middleware file per project: at its root, or under src.
     const file = ["middleware.ts", "middleware.js", "src/middleware.ts", "src/middleware.js"].map((f) => join(project, f)).find((f) => index.languageFacts(f) !== null);
     if (!file) continue;
@@ -331,22 +362,21 @@ function run(index: PluginIndex<NextFact>): Analysis {
       addUnknown({ plugin: PLUGIN, site: { file, line: 1, column: 1 }, scope: { project }, affects: ["applies_middleware"], cause: "dynamic", name: "middleware", note: "the middleware file exports no function definition named middleware and no named default export, so which routes its middleware runs for is not known", count: null, exact: false });
       continue;
     }
-    const own = new Set(routers.filter((r) => r.project === project).map((r) => r.id));
     const matcher = of(file, "matcher")[0];
     const site = at(file, fn);
     addRole(fn.id, "middleware", "nextjs", null, { kind: "role-path", tier: "certain", site, via: null, premises: [], rule: rule("nextjs-middleware"), note: null });
     const parsed = matcher?.values?.map((m) => readMatcher(m)) ?? null;
     if (matcher && matcher.values === null) {
-      addUnknown({ plugin: PLUGIN, site: { file, line: matcher.line, column: matcher.column }, scope: { project }, affects: ["applies_middleware"], cause: "dynamic", name: "matcher", note: "the middleware's matcher is computed, so the routes it runs for are not known", count: null, exact: false });
+      addUnknown({ plugin: PLUGIN, site: { file, line: matcher.line, column: matcher.column }, scope: { project }, affects: ["applies_middleware"], cause: "dynamic", name: "matcher", note: "the middleware's matcher is computed, so the routes it runs for are not known", count: null, exact: false, symbol: fn.id });
       continue;
     }
     // A cut list: a route no entry read selects may be selected by one past the cut.
     const cutList = matcher?.more ?? 0;
-    if (cutList > 0) addUnknown({ plugin: PLUGIN, site: { file, line: matcher?.line ?? 1, column: matcher?.column ?? 1 }, scope: { project }, affects: ["applies_middleware"], cause: "fan-out-capped", name: "matcher", note: `the matcher list has ${cutList} entries past the ${matcher?.values?.length ?? 0} the plugin reads, so a route only those entries select is linked as possible`, count: cutList, exact: true });
+    if (cutList > 0) addUnknown({ plugin: PLUGIN, site: { file, line: matcher?.line ?? 1, column: matcher?.column ?? 1 }, scope: { project }, affects: ["applies_middleware"], cause: "fan-out-capped", name: "matcher", note: `the matcher list has ${cutList} entries past the ${matcher?.values?.length ?? 0} the plugin reads, so a route only those entries select is linked as possible`, count: cutList, exact: true, symbol: fn.id });
     const tooLong = parsed?.filter((m) => m === "cap").length ?? 0;
-    if (tooLong > 0) addUnknown({ plugin: PLUGIN, site: { file, line: matcher?.line ?? 1, column: matcher?.column ?? 1 }, scope: { project }, affects: ["applies_middleware"], cause: "fan-out-capped", name: "matcher", note: `${tooLong} matcher entries have more than ${MAX_PATTERN_SEGMENTS} segments, which the plugin does not compare, so a route they may select is linked as possible`, count: tooLong, exact: true });
-    for (const reg of registrations) {
-      if (reg.app === null || !own.has(reg.app) || reg.pattern === null) continue;
+    if (tooLong > 0) addUnknown({ plugin: PLUGIN, site: { file, line: matcher?.line ?? 1, column: matcher?.column ?? 1 }, scope: { project }, affects: ["applies_middleware"], cause: "fan-out-capped", name: "matcher", note: `${tooLong} matcher entries have more than ${MAX_PATTERN_SEGMENTS} segments, which the plugin does not compare, so a route they may select is linked as possible`, count: tooLong, exact: true, symbol: fn.id });
+    for (const reg of registrationsByProject.get(project) ?? []) {
+      if (reg.app === null || reg.pattern === null) continue;
       let tier: "certain" | "possible" | null = null;
       let why: string | null = null;
       if (!parsed) tier = "certain"; // no matcher: every request
@@ -391,15 +421,22 @@ function run(index: PluginIndex<NextFact>): Analysis {
   // A budget or a cap counted across the whole build.
   const whole = { build: true } as const;
   const cut = (affects: FrameworkUnknown["affects"], cause: FrameworkUnknown["cause"], count: number | null, note: string) => unknowns.push({ plugin: PLUGIN, site: null, scope: whole, affects, cause, name: null, note, count, exact: count !== null });
-  const unread = [...factCache.values()].filter((v) => v === null).length;
-  if (unread > 0) cut(["handles"], "budget", unread, `${unread} files were not read: the Next.js plugin reads at most ${MAX_FACTS_READ} facts in one build`);
-  if (refused.paths > 0) cut(["handles"], "budget", null, `the Next.js plugin examines at most ${MAX_PATHS} paths in one build; the routes past it are not listed`);
-  if (refused.registrations > 0) cut(["handles"], "fan-out-capped", refused.registrations, `${refused.registrations} routes were left out: the Next.js plugin keeps at most ${MAX_REGISTRATIONS} in one build`);
-  if (refused.middlewareEdges > 0) cut(["applies_middleware"], "fan-out-capped", refused.middlewareEdges, `${refused.middlewareEdges} middleware edges were left out: the Next.js plugin keeps at most ${MAX_MIDDLEWARE_EDGES} in one build`);
   if (segmentsCut > 0) cut(["handles"], "fan-out-capped", segmentsCut, `${segmentsCut} files more than ${MAX_PATTERN_SEGMENTS} folders deep were not read as routes`);
-  if (refused.matchWork > 0) cut(["applies_middleware"], "budget", null, `the plugin stopped matching middleware to routes after ${MAX_MATCH_WORK} steps in this build; the routes past it are not linked to their middleware`);
-  if (refused.roles > 0) cut(["handles"], "fan-out-capped", refused.roles, `${refused.roles} roles were left out: the Next.js plugin gives at most ${MAX_ROLES} roles in one build`);
-  if (unknownsLeftOut > 0) cut(["handles"], "fan-out-capped", unknownsLeftOut, `${unknownsLeftOut} more unknowns past the first ${MAX_UNKNOWNS} were left out`);
+  // Each build budget's record of what it cut, the only place a refused
+  // take is said: a record over every budget, so a budget added without
+  // one does not typecheck. Each floors every caller of the build
+  // (escape-corpus/cap-fw-nextjs-build-budgets.json trips one).
+  const unread = [...factCache.values()].filter((v) => v === null).length;
+  const spentOut: Record<Spend, () => void> = {
+    facts: () => cut(["handles"], "budget", unread, `${unread} files were not read: the Next.js plugin reads at most ${MAX_FACTS_READ} facts in one build`),
+    paths: () => cut(["handles"], "budget", null, `the Next.js plugin examines at most ${MAX_PATHS} paths in one build; the routes past it are not listed`),
+    registrations: () => cut(["handles"], "fan-out-capped", refused.registrations, `${refused.registrations} routes were left out: the Next.js plugin keeps at most ${MAX_REGISTRATIONS} in one build`),
+    middlewareEdges: () => cut(["applies_middleware"], "fan-out-capped", refused.middlewareEdges, `${refused.middlewareEdges} middleware edges were left out: the Next.js plugin keeps at most ${MAX_MIDDLEWARE_EDGES} in one build`),
+    matchWork: () => cut(["applies_middleware"], "budget", null, `the plugin stopped matching middleware to routes after ${MAX_MATCH_WORK} steps in this build; the routes past it are not linked to their middleware`),
+    roles: () => cut(["handles"], "fan-out-capped", refused.roles, `${refused.roles} roles were left out: the Next.js plugin gives at most ${MAX_ROLES} roles in one build`),
+    unknowns: () => cut(["handles"], "fan-out-capped", refused.unknowns, `${refused.unknowns} more unknowns past the first ${MAX_UNKNOWNS} were left out`),
+  };
+  for (const k of Object.keys(spentOut) as Spend[]) if (refused[k] > 0) spentOut[k]();
 
   return { apps, output: { roles, entities: registrations, edges, unknowns } };
 }
